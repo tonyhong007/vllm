@@ -703,14 +703,6 @@ class VllmConfig:
                         "Overriding cudagraph_mode to PIECEWISE."
                     )
                     self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
-                # prefill context parallel does not support full cudagraphs
-                elif self.parallel_config.prefill_context_parallel_size > 1:
-                    logger.warning_once(
-                        "Prefill context parallel (PCP) is enabled, which is "
-                        "incompatible with full CUDA graphs. "
-                        "Overriding cudagraph_mode to PIECEWISE."
-                    )
-                    self.compilation_config.cudagraph_mode = CUDAGraphMode.PIECEWISE
                 elif (
                     model_config.is_encoder_decoder
                     and self.compilation_config.cudagraph_mode
