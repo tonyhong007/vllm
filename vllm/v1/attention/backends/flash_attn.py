@@ -211,6 +211,10 @@ class FlashAttentionMetadata:
     # CommonAttentionMetadata.pcp_kv_restore_idx when PCP is active.
     pcp_kv_restore_idx: torch.Tensor | None = None
 
+    # Global token offset of the first token in this chunked-prefill
+    # step (used by _forward_with_pcp to read prior K/V from cache).
+    pcp_step_start: int = 0
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     prefix_scheduler_metadata: torch.Tensor | None = None
@@ -489,6 +493,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             pcp_kv_restore_idx=getattr(
                 common_attn_metadata, "pcp_kv_restore_idx", None
             ),
+            pcp_step_start=getattr(common_attn_metadata, "pcp_step_start", 0),
             use_cascade=use_cascade,
             common_prefix_len=common_prefix_len,
             scheduler_metadata=scheduler_metadata,
@@ -650,16 +655,120 @@ class FlashAttentionImpl(AttentionImpl):
             # op uses the slot_mapping's shape to determine the number of
             # actual tokens.
             #
-            reshape_and_cache_flash(
-                key,
-                value,
-                key_cache,
-                value_cache,
-                attn_metadata.slot_mapping,
-                self.kv_cache_dtype,
-                layer._k_scale,
-                layer._v_scale,
+            # PCP (option B: replicated storage): each rank computed K/V
+            # only for its DualChunkSwap shard of the current step. We
+            # all-gather K/V across the PCP group and reorder via
+            # attn_metadata.pcp_kv_restore_idx so that this rank's cache
+            # ends up holding the FULL step's K/V (not just its 1/N).
+            # attn_metadata.slot_mapping was likewise all-gathered in
+            # _build_attention_metadata, so cache writes land at the
+            # correct global slots. After the cache write, this rank's
+            # paged cache contains the full sequence up to step_end and
+            # subsequent attention can use the standard FA paged path.
+            pcp_kv_restore_idx = getattr(
+                attn_metadata, "pcp_kv_restore_idx", None
             )
+            import os as _os
+            _dbg_cache = bool(_os.environ.get("PCP_DEBUG"))
+            if _dbg_cache and not hasattr(
+                FlashAttentionImpl, "_pcp_cache_dbg_seen"
+            ):
+                FlashAttentionImpl._pcp_cache_dbg_seen = 0
+            if pcp_kv_restore_idx is not None and self.pcp_world_size > 1:
+                from vllm.distributed.parallel_state import get_pcp_group
+
+                pcp_group = get_pcp_group()
+                k_flat = key[:num_actual_tokens].contiguous()
+                v_flat = value[:num_actual_tokens].contiguous()
+                gathered_k = pcp_group.all_gather(k_flat, dim=0)
+                gathered_v = pcp_group.all_gather(v_flat, dim=0)
+                gathered_k = gathered_k[pcp_kv_restore_idx]
+                gathered_v = gathered_v[pcp_kv_restore_idx]
+                if (
+                    _dbg_cache
+                    and FlashAttentionImpl._pcp_cache_dbg_seen < 2
+                    and pcp_group.rank_in_group == 0
+                ):
+                    FlashAttentionImpl._pcp_cache_dbg_seen += 1
+                    sm = attn_metadata.slot_mapping
+                    logger.warning(
+                        "PCP_DBG[cache write pre] gathered_k_sum=%.4f "
+                        "gathered_v_sum=%.4f slot_mapping_shape=%s "
+                        "slot_first8=%s slot_last8=%s",
+                        gathered_k.float().sum().item(),
+                        gathered_v.float().sum().item(),
+                        tuple(sm.shape),
+                        sm[:8].cpu().tolist(),
+                        sm[-8:].cpu().tolist(),
+                    )
+                reshape_and_cache_flash(
+                    gathered_k,
+                    gathered_v,
+                    key_cache,
+                    value_cache,
+                    attn_metadata.slot_mapping,
+                    self.kv_cache_dtype,
+                    layer._k_scale,
+                    layer._v_scale,
+                )
+                if (
+                    _dbg_cache
+                    and FlashAttentionImpl._pcp_cache_dbg_seen <= 2
+                    and pcp_group.rank_in_group == 0
+                ):
+                    # Re-read the just-written cache entries via the
+                    # slot_mapping and dump their sums. These should
+                    # equal what TP=1 wrote at the same slots.
+                    sm = attn_metadata.slot_mapping.to(torch.long)
+                    valid = sm[sm >= 0]
+                    if valid.numel() > 0:
+                        kc_flat = key_cache.flatten(0, 1)
+                        vc_flat = value_cache.flatten(0, 1)
+                        kc_check = kc_flat.index_select(0, valid).float()
+                        vc_check = vc_flat.index_select(0, valid).float()
+                        logger.warning(
+                            "PCP_DBG[cache write post] num_written=%d "
+                            "kc_sum=%.4f vc_sum=%.4f kc_first=%.4f kc_last=%.4f",
+                            valid.numel(),
+                            kc_check.sum().item(),
+                            vc_check.sum().item(),
+                            kc_check.flatten()[0].item(),
+                            kc_check.flatten()[-1].item(),
+                        )
+            else:
+                reshape_and_cache_flash(
+                    key,
+                    value,
+                    key_cache,
+                    value_cache,
+                    attn_metadata.slot_mapping,
+                    self.kv_cache_dtype,
+                    layer._k_scale,
+                    layer._v_scale,
+                )
+                if _dbg_cache and not hasattr(
+                    FlashAttentionImpl, "_tp_cache_dbg_seen"
+                ):
+                    FlashAttentionImpl._tp_cache_dbg_seen = True
+                    sm = attn_metadata.slot_mapping.to(torch.long)
+                    valid = sm[sm >= 0]
+                    if valid.numel() > 0:
+                        kc_flat = key_cache.flatten(0, 1)
+                        vc_flat = value_cache.flatten(0, 1)
+                        kc_check = kc_flat.index_select(0, valid).float()
+                        vc_check = vc_flat.index_select(0, valid).float()
+                        logger.warning(
+                            "PCP_DBG[TP ref cache write] num_written=%d "
+                            "kc_sum=%.4f vc_sum=%.4f kc_first=%.4f kc_last=%.4f "
+                            "slot_first8=%s slot_last8=%s",
+                            valid.numel(),
+                            kc_check.sum().item(),
+                            vc_check.sum().item(),
+                            kc_check.flatten()[0].item(),
+                            kc_check.flatten()[-1].item(),
+                            sm[:8].cpu().tolist(),
+                            sm[-8:].cpu().tolist(),
+                        )
 
         if self.kv_cache_dtype.startswith("fp8"):
             # queries are quantized in the attention layer
@@ -679,6 +788,34 @@ class FlashAttentionImpl(AttentionImpl):
 
             descale_shape = (cu_seqlens_q.shape[0] - 1, self.num_kv_heads)
 
+            import os as _os
+            if (
+                _os.environ.get("PCP_DEBUG")
+                and self.pcp_world_size > 1
+                and not hasattr(FlashAttentionImpl, "_pcp_fa_call_seen")
+            ):
+                FlashAttentionImpl._pcp_fa_call_seen = 0
+            if (
+                _os.environ.get("PCP_DEBUG")
+                and self.pcp_world_size > 1
+                and FlashAttentionImpl._pcp_fa_call_seen < 80
+            ):
+                FlashAttentionImpl._pcp_fa_call_seen += 1
+                logger.warning(
+                    "PCP_DBG[FA call %d] q_shape=%s block_table_shape=%s "
+                    "cu_seqlens_q=%s seqused_k=%s max_q=%d max_k=%d "
+                    "step_start=%d num_actual_tokens=%d",
+                    FlashAttentionImpl._pcp_fa_call_seen,
+                    tuple(query.shape),
+                    tuple(block_table.shape),
+                    cu_seqlens_q.cpu().tolist(),
+                    seqused_k.cpu().tolist(),
+                    max_seqlen_q,
+                    max_seqlen_k,
+                    int(getattr(attn_metadata, "pcp_step_start", -1)),
+                    num_actual_tokens,
+                )
+
             if self.dcp_world_size > 1:
                 self._forward_with_dcp(
                     query[:num_actual_tokens],
@@ -693,20 +830,14 @@ class FlashAttentionImpl(AttentionImpl):
                     v_descale=layer._v_scale.expand(descale_shape),
                 )
                 return output
-            elif (
-                self.pcp_world_size > 1
-                and getattr(attn_metadata, "pcp_kv_restore_idx", None)
-                is not None
-            ):
-                self._forward_with_pcp(
-                    query[:num_actual_tokens],
-                    key[:num_actual_tokens],
-                    value[:num_actual_tokens],
-                    output[:num_actual_tokens],
-                    attn_metadata,
-                )
-                return output
             else:
+                # PCP (option B: replicated storage) uses the standard
+                # paged FA path. Each rank's local Q is its DualChunkSwap
+                # shard (2 virtual reqs = head + tail); the local cache
+                # holds the full sequence (replicated via the all-gather
+                # before reshape_and_cache_flash). cu_seqlens_q, seq_lens,
+                # and block_table are already set up per virtual req by
+                # _prepare_inputs / _build_attention_metadata.
                 decode_query = query[:num_actual_tokens]
                 decode_output = output[:num_actual_tokens]
                 flash_attn_varlen_func(
@@ -745,6 +876,14 @@ class FlashAttentionImpl(AttentionImpl):
                         decode_output.float().flatten()[-1].item(),
                         tuple(decode_output.shape),
                     )
+                    _dump_dir = _os.environ.get("PCP_DUMP")
+                    if _dump_dir:
+                        _os.makedirs(_dump_dir, exist_ok=True)
+                        import torch as _torch
+                        _torch.save(
+                            decode_output.float().cpu(),
+                            f"{_dump_dir}/fa_out_layer1.pt",
+                        )
                 return output
 
         # Cascade attention (rare case).
@@ -861,6 +1000,8 @@ class FlashAttentionImpl(AttentionImpl):
         query: torch.Tensor,
         key: torch.Tensor,
         value: torch.Tensor,
+        key_cache: torch.Tensor,
+        value_cache: torch.Tensor,
         output: torch.Tensor,
         attn_metadata: FlashAttentionMetadata,
     ) -> None:
@@ -870,15 +1011,15 @@ class FlashAttentionImpl(AttentionImpl):
         the matching K, V from local input). We all-gather Q, K, V
         across the PCP group, reorder into global token order via
         attn_metadata.pcp_kv_restore_idx, and run FA in direct-tensor
-        mode against the full sequence. After the FA call we scatter
-        the global output back to each rank's local Q positions.
+        mode against the full sequence.
 
-        This sidesteps the PagedKV layout conflict (interleaved storage
-        vs DualChunkSwap distribution) by doing the attention on raw
-        tensors and not consulting the paged cache at all. The cache
-        write earlier in forward() still happens (each rank writes its
-        local KV via standard slot_mapping with -1 mask), so the cache
-        is correct for subsequent decode steps.
+        For chunked prefill: when attn_metadata.pcp_step_start > 0,
+        prior tokens have been written to the paged KV cache by previous
+        steps (each rank wrote only its 1/N owned positions under
+        interleaved layout). We read those owned positions from the
+        local cache, all-gather across PCP, interleave back to global
+        position order, and concatenate with this step's K/V so FA sees
+        the full sequence [0..step_start + this_step) on the K side.
 
         Memory cost: each rank materializes the full sequence's Q, K, V
         for the duration of the attention compute (P x rank-local
@@ -891,6 +1032,7 @@ class FlashAttentionImpl(AttentionImpl):
 
         pcp_group = get_pcp_group()
         kv_restore_idx = attn_metadata.pcp_kv_restore_idx
+        step_start = int(getattr(attn_metadata, "pcp_step_start", 0))
 
         # All-gather Q, K, V across PCP. Each rank contributes its
         # local DualChunkSwap shard. After gather we have a tensor of
@@ -939,15 +1081,97 @@ class FlashAttentionImpl(AttentionImpl):
                 v_full.float().sum().item(),
             )
 
-        # Build cu_seqlens spanning the full gathered sequence. For a
-        # single request this is [0, total_global]. For batched runs we
-        # would need to know per-request global lengths; this code path
-        # assumes batch=1 prefill (the common TTFT measurement case).
-        # TODO(pcp-multi-req): extend to multi-request batches by
-        # tracking per-physical-req global lengths in pcp_manager.
-        total_global = q_full.shape[0]
-        cu_seqlens = torch.tensor(
-            [0, total_global],
+        # this_step_tokens = K/V we just gathered for this chunked-prefill
+        # step. K_full / V_full are in global position order [step_start ..
+        # step_start + this_step_tokens).
+        this_step_tokens = q_full.shape[0]
+
+        # Chunked prefill: if step_start > 0, read prior KV from the
+        # local cache, all-gather across PCP, interleave back to global
+        # position order, and prepend to k_full / v_full so FA sees the
+        # full K/V [0..step_start + this_step).
+        if step_start > 0:
+            pcp_world_size = pcp_group.world_size
+            pcp_rank_local = pcp_group.rank_in_group
+            kernel_block_size = key_cache.shape[1]
+            virtual_block_size = kernel_block_size * pcp_world_size
+
+            # Prior positions owned by THIS rank under interleave_size=1
+            # interleaved layout: positions p in [0..step_start) where
+            # p % pcp_world_size == pcp_rank.
+            owned_positions = torch.arange(
+                pcp_rank_local,
+                step_start,
+                pcp_world_size,
+                device=key_cache.device,
+                dtype=torch.long,
+            )
+
+            # Slot for each owned position:
+            #   slot = block_table[req][p // virtual_block_size] * kernel_block_size
+            #          + ((p % virtual_block_size) // pcp_world_size)
+            # batch=1 assumption: use block_table row 0.
+            block_table_row = attn_metadata.block_table[0]
+            block_idx = owned_positions // virtual_block_size
+            block_ids = block_table_row[block_idx].to(torch.long)
+            slot_within = (owned_positions % virtual_block_size) // pcp_world_size
+            slots = block_ids * kernel_block_size + slot_within
+
+            key_cache_flat = key_cache.flatten(0, 1)
+            value_cache_flat = value_cache.flatten(0, 1)
+            local_prior_k = key_cache_flat.index_select(0, slots)
+            local_prior_v = value_cache_flat.index_select(0, slots)
+
+            # All-gather: gathered[r * len + i] = rank r's i-th owned token.
+            gathered_prior_k = pcp_group.all_gather(
+                local_prior_k.contiguous(), dim=0
+            )
+            gathered_prior_v = pcp_group.all_gather(
+                local_prior_v.contiguous(), dim=0
+            )
+            # Interleave: position 0 from r0, 1 from r1, ..., p_world from r0
+            # again. Equivalent to view(world, len, ...).transpose(0,1).
+            len_per_rank = local_prior_k.shape[0]
+            tail_shape = gathered_prior_k.shape[1:]
+            prior_k = (
+                gathered_prior_k.view(
+                    pcp_world_size, len_per_rank, *tail_shape
+                )
+                .transpose(0, 1)
+                .contiguous()
+                .view(-1, *tail_shape)
+            )
+            prior_v = (
+                gathered_prior_v.view(
+                    pcp_world_size, len_per_rank, *tail_shape
+                )
+                .transpose(0, 1)
+                .contiguous()
+                .view(-1, *tail_shape)
+            )
+
+            # If step_start is not a multiple of pcp_world_size, the
+            # interleave produces step_start tokens correctly because each
+            # rank has ceil(step_start / world) entries with the remainder
+            # distributed; truncate to step_start to be safe.
+            prior_k = prior_k[:step_start]
+            prior_v = prior_v[:step_start]
+
+            k_full = torch.cat([prior_k, k_full], dim=0)
+            v_full = torch.cat([prior_v, v_full], dim=0)
+
+        total_k_len = k_full.shape[0]
+        # FA varlen call: Q is this step's gathered tokens (this_step_tokens),
+        # K/V is prior + this step (total_k_len). Q is positioned as the
+        # *suffix* of K, so FA's causal=True does the right masking
+        # (Q[i] attends to K[0..step_start + i]).
+        cu_seqlens_q = torch.tensor(
+            [0, this_step_tokens],
+            dtype=torch.int32,
+            device=q_full.device,
+        )
+        cu_seqlens_k = torch.tensor(
+            [0, total_k_len],
             dtype=torch.int32,
             device=q_full.device,
         )
@@ -960,10 +1184,10 @@ class FlashAttentionImpl(AttentionImpl):
             k=k_full,
             v=v_full,
             out=global_output,
-            cu_seqlens_q=cu_seqlens,
-            cu_seqlens_k=cu_seqlens,
-            max_seqlen_q=total_global,
-            max_seqlen_k=total_global,
+            cu_seqlens_q=cu_seqlens_q,
+            cu_seqlens_k=cu_seqlens_k,
+            max_seqlen_q=this_step_tokens,
+            max_seqlen_k=total_k_len,
             softmax_scale=self.scale,
             causal=True,
             alibi_slopes=self.alibi_slopes,
@@ -983,6 +1207,14 @@ class FlashAttentionImpl(AttentionImpl):
                 global_output.float().flatten()[0].item(),
                 global_output.float().flatten()[-1].item(),
             )
+            _dump_dir = _os.environ.get("PCP_DUMP")
+            if _dump_dir and pcp_group.rank_in_group == 0:
+                _os.makedirs(_dump_dir, exist_ok=True)
+                import torch as _torch
+                _torch.save(
+                    global_output.float().cpu(),
+                    f"{_dump_dir}/fa_out_layer1.pt",
+                )
 
         # Scatter global_output back to local Q positions. kv_restore_idx
         # maps gathered_buf_idx -> global_pos_idx. To go from

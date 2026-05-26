@@ -140,7 +140,12 @@ class BlockTable:
         # block_size.
         total_cp_world_size = self.pcp_world_size * self.dcp_world_size
         total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
-        if total_cp_world_size > 1:
+        # NOTE(pcp-storage-replication): only DCP uses the interleaved
+        # 1/N storage layout (with the -1 mask for non-owned positions).
+        # PCP in this fork replicates the full sequence per rank — see
+        # kv_cache_manager.py for the design rationale. Under PCP-only
+        # (DCP=1) we fall through to the standard slot formula.
+        if self.dcp_world_size > 1:
             # Note(hc): The DCP implement store kvcache with an interleave
             # style, the kvcache for the token whose token_idx is i is
             # always stored on the GPU whose dcp_rank equals i % cp_world_size:
@@ -287,12 +292,16 @@ class MultiGroupBlockTable:
 
         total_cp_world_size = dcp_world_size * pcp_world_size
 
+        # NOTE(pcp-storage-replication): see kv_cache_manager.py. PCP-only
+        # replicates the full sequence per rank (no block_size scaling
+        # for PCP), so max_num_blocks_per_req should not be divided by
+        # pcp_world_size. Only DCP divides.
         self.block_tables = [
             BlockTable(
                 block_size,
                 max_num_reqs,
                 max(
-                    cdiv(max_model_len, block_size * total_cp_world_size),
+                    cdiv(max_model_len, block_size * dcp_world_size),
                     1 + num_speculative_tokens,
                 ),
                 max_num_batched_tokens,

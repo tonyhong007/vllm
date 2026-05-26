@@ -101,6 +101,13 @@ class CommonAttentionMetadata:
     DualChunkSwap-partitioned subset of the sequence; this tensor
     reorders the all-gathered K/V back to global position order."""
 
+    pcp_step_start: int = 0
+    """Global position of the first token in this prefill step (= number
+    of tokens already prefilled in prior chunked-prefill steps for the
+    physical request). Used by _forward_with_pcp to know how many prior
+    K/V positions to read from the local cache and concatenate with the
+    current step's gathered K/V. Only meaningful for batch=1 PCP today."""
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.14.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
@@ -164,6 +171,7 @@ class CommonAttentionMetadata:
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
             pcp_kv_restore_idx=self.pcp_kv_restore_idx,
+            pcp_step_start=self.pcp_step_start,
         )
 
 

@@ -131,9 +131,22 @@ class KVCacheManager:
                 0
             ].kv_cache_spec.block_size
 
-            if dcp_world_size * pcp_world_size > 1:
+            # NOTE(pcp-storage-replication): upstream PR #28718 scales
+            # block_size by dcp * pcp to support 1/N interleaved storage
+            # per rank. In this fork PCP runs FA + DualChunkSwap, which
+            # is incompatible with that modular interleave (DualChunkSwap
+            # chunks don't align). As an interim, under PCP-only (DCP=1)
+            # we *replicate* the full sequence on each rank's cache so
+            # compute distribution works (each rank does FA on 1/N of Q
+            # against full local K/V). Storage cost: P x the ideal
+            # sharded layout. True 1/N storage requires PCP-aware
+            # scheduler / block_allocator changes (upstream WIP for MLA
+            # in PR #36306).
+            # TODO(pcp-storage): replace with sharded storage when the
+            # scheduler-side work lands.
+            if dcp_world_size > 1:
                 assert len(kv_cache_config.kv_cache_groups) == 1
-                self.block_size *= dcp_world_size * pcp_world_size
+                self.block_size *= dcp_world_size
 
 
         self.coordinator = get_kv_cache_coordinator(

@@ -1500,12 +1500,35 @@ class GPUModelRunner(
         self.seq_lens.np[num_reqs:].fill(0)
         self.seq_lens.copy_to_gpu()
 
-        # discard_request_mask: with PCP virtual requests, each virtual req
-        # has partial seq_lens by design — don't discard based on
-        # seq_lens < num_tokens. Hidden-state restore later assembles the
-        # full sequence for sampling.
+        # discard_request_mask: with PCP virtual requests, each virtual
+        # req has partial seq_lens by design; checking per-virtual-req
+        # seq_lens vs the physical req's total tokens would falsely
+        # discard valid samples. Instead under PCP we discard only when
+        # the current chunked-prefill step has NOT yet covered the end
+        # of the physical req's prompt. Without this, partial-prefill
+        # steps would still emit a (garbage) sample at logits_indices.
         if pcp_virtual_to_physical is not None:
-            self.discard_request_mask.np[:num_reqs] = False
+            num_tokens = [
+                self.requests[r].num_tokens for r in self.input_batch.req_ids
+            ]
+            num_tokens_np = np.array(num_tokens, dtype=np.int32)
+            # phys_sched_global = per-physical-req tokens scheduled this
+            # step (= sum of its 2 virtual reqs' counts, x pcp_world_size
+            # because each rank has only 1/N of the step).
+            phys_sched_local = np.add.reduceat(
+                num_scheduled_tokens,
+                np.arange(0, num_reqs, 2),
+            )
+            phys_sched_global = phys_sched_local * self.pcp_world_size
+            num_computed = self.input_batch.num_computed_tokens_cpu[
+                :num_physical_reqs
+            ]
+            step_end_global = num_computed + phys_sched_global
+            phys_discard = step_end_global < num_tokens_np
+            # Two virtual reqs per physical → replicate the mask.
+            self.discard_request_mask.np[:num_reqs] = np.repeat(
+                phys_discard, 2
+            )
         else:
             num_tokens = [
                 self.requests[r].num_tokens for r in self.input_batch.req_ids
@@ -1743,18 +1766,27 @@ class GPUModelRunner(
                 logits_indices
             )
 
-        # PCP: install the KV restore index on the metadata. Attention
-        # forward will use it to reorder all-gathered K/V into global
-        # position order. We keep slot_mapping per-rank-local (with -1
-        # mask for not-owned positions) so each rank only writes its own
-        # KV shard to its own local cache. The attention forward does
-        # not read from the cache under PCP — it all-gathers Q/K/V at
-        # compute time and runs FA in direct-tensor mode.
+        # PCP (option B: storage replicated, compute distributed):
+        # 1. All-gather slot_mapping across PCP and reorder to global
+        #    position order via kv_restore_idx, so each rank's cache
+        #    write covers the FULL sequence (not just its DualChunkSwap
+        #    shard). The FA cache-write path will also all-gather K/V.
+        # 2. Replicate block_table entries to match the 2x virtual req
+        #    count under DualChunkSwap (head + tail per physical req).
+        # See kv_cache_manager.py for the storage-replication rationale.
         if self.pcp_manager is not None:
-            cm_base.pcp_kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
-            # Block table is indexed by virtual req under PCP. Each pair
-            # of virtual reqs (head, tail) maps to one physical req in
-            # order, so replicate physical entries 2x.
+            pcp_group = get_pcp_group()
+            kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
+            cm_base.pcp_kv_restore_idx = kv_restore_idx
+            cm_base.pcp_step_start = int(
+                self.input_batch.num_computed_tokens_cpu[0]
+            )
+            gathered_slot_mapping = pcp_group.all_gather(
+                slot_mapping_gid_0[:num_tokens].contiguous(), dim=0
+            )
+            if kv_restore_idx is not None:
+                gathered_slot_mapping = gathered_slot_mapping[kv_restore_idx]
+            cm_base.slot_mapping = gathered_slot_mapping
             phys_block_table = cm_base.block_table_tensor[: num_reqs_padded // 2]
             cm_base.block_table_tensor = phys_block_table.repeat_interleave(
                 2, dim=0
@@ -3288,15 +3320,52 @@ class GPUModelRunner(
                 hidden_states = model_output
                 aux_hidden_states = None
 
+            import os as _os
+            if (
+                _os.environ.get("PCP_DEBUG")
+                and self.pcp_manager is None
+                and not isinstance(hidden_states, IntermediateTensors)
+            ):
+                logger.warning(
+                    "PCP_DBG[TP ref HS] shape=%s sum=%.4f "
+                    "hs_at_last_sum=%.4f hs_at_0_sum=%.4f",
+                    tuple(hidden_states.shape),
+                    hidden_states.float().sum().item(),
+                    hidden_states[-1].float().sum().item(),
+                    hidden_states[0].float().sum().item(),
+                )
+
             # PCP: gather hidden states across PCP ranks and reorder to
             # global position order for sampling. After this call each
             # rank has the full sequence's hidden states.
             if self.pcp_manager is not None and not isinstance(
                 hidden_states, IntermediateTensors
             ):
+                import os as _os
+                if _os.environ.get("PCP_DEBUG"):
+                    _local_sum = hidden_states.float().sum().item()
+                    _local_last = hidden_states.float().flatten()[-1].item()
+                    logger.warning(
+                        "PCP_DBG[pre-restore HS] local_shape=%s "
+                        "local_sum=%.4f local_last_elem=%.4f",
+                        tuple(hidden_states.shape),
+                        _local_sum,
+                        _local_last,
+                    )
                 hidden_states = self.pcp_manager.restore_hidden_states(
                     hidden_states
                 )
+                if _os.environ.get("PCP_DEBUG"):
+                    logger.warning(
+                        "PCP_DBG[post-restore HS] global_shape=%s "
+                        "global_sum=%.4f hs_at_1023_sum=%.4f hs_at_0_sum=%.4f",
+                        tuple(hidden_states.shape),
+                        hidden_states.float().sum().item(),
+                        hidden_states[-1].float().sum().item()
+                        if hidden_states.shape[0] >= 1024
+                        else 0.0,
+                        hidden_states[0].float().sum().item(),
+                    )
                 # TODO(pcp+aux): aux_hidden_states gather is not handled yet.
 
             if not self.broadcast_pp_output:
