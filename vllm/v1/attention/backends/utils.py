@@ -95,6 +95,12 @@ class CommonAttentionMetadata:
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
+    pcp_kv_restore_idx: torch.Tensor | None = None
+    """Indices for restoring KV order after all-gather in prefill
+    context parallelism (PCP). When PCP is active, each rank holds a
+    DualChunkSwap-partitioned subset of the sequence; this tensor
+    reorders the all-gathered K/V back to global position order."""
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.14.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
@@ -157,6 +163,7 @@ class CommonAttentionMetadata:
             encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
+            pcp_kv_restore_idx=self.pcp_kv_restore_idx,
         )
 
 
