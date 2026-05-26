@@ -732,6 +732,19 @@ class FlashAttentionImpl(AttentionImpl):
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
                 )
+                import os as _os
+                if _os.environ.get("PCP_DEBUG") and not hasattr(
+                    FlashAttentionImpl, "_pcp_ref_out_seen"
+                ):
+                    FlashAttentionImpl._pcp_ref_out_seen = True
+                    logger.warning(
+                        "PCP_DBG[ref FA out] decode_out_sum=%.4f "
+                        "first=%.4f last=%.4f shape=%s",
+                        decode_output.float().sum().item(),
+                        decode_output.float().flatten()[0].item(),
+                        decode_output.float().flatten()[-1].item(),
+                        tuple(decode_output.shape),
+                    )
                 return output
 
         # Cascade attention (rare case).
@@ -886,10 +899,45 @@ class FlashAttentionImpl(AttentionImpl):
         q_full = pcp_group.all_gather(query.contiguous(), dim=0)
         k_full = pcp_group.all_gather(key.contiguous(), dim=0)
         v_full = pcp_group.all_gather(value.contiguous(), dim=0)
+
+        import os as _os
+        _dbg = bool(_os.environ.get("PCP_DEBUG"))
+        if _dbg and not hasattr(FlashAttentionImpl, "_pcp_pcp_seen"):
+            FlashAttentionImpl._pcp_pcp_seen = 0
+        if _dbg and FlashAttentionImpl._pcp_pcp_seen < 1:
+            FlashAttentionImpl._pcp_pcp_seen += 1
+            logger.warning(
+                "PCP_DBG[gathered raw] q_full_shape=%s q_full_sum=%.4f "
+                "q_full_first=%.4f k_full_sum=%.4f v_full_sum=%.4f",
+                tuple(q_full.shape),
+                q_full.float().sum().item(),
+                q_full.float().flatten()[0].item(),
+                k_full.float().sum().item(),
+                v_full.float().sum().item(),
+            )
+            if kv_restore_idx is not None:
+                logger.warning(
+                    "PCP_DBG[restore_idx] shape=%s first16=%s last16=%s",
+                    tuple(kv_restore_idx.shape),
+                    kv_restore_idx[:16].cpu().tolist(),
+                    kv_restore_idx[-16:].cpu().tolist(),
+                )
+
         if kv_restore_idx is not None:
             q_full = q_full[kv_restore_idx]
             k_full = k_full[kv_restore_idx]
             v_full = v_full[kv_restore_idx]
+
+        if _dbg and FlashAttentionImpl._pcp_pcp_seen == 1:
+            FlashAttentionImpl._pcp_pcp_seen = 2
+            logger.warning(
+                "PCP_DBG[gathered restored] q_sum=%.4f q_first=%.4f "
+                "k_sum=%.4f v_sum=%.4f",
+                q_full.float().sum().item(),
+                q_full.float().flatten()[0].item(),
+                k_full.float().sum().item(),
+                v_full.float().sum().item(),
+            )
 
         # Build cu_seqlens spanning the full gathered sequence. For a
         # single request this is [0, total_global]. For batched runs we
@@ -924,6 +972,17 @@ class FlashAttentionImpl(AttentionImpl):
             fa_version=self.vllm_flash_attn_version,
             s_aux=self.sinks,
         )
+        import os as _os
+        if _os.environ.get("PCP_DEBUG") and not hasattr(
+            FlashAttentionImpl, "_pcp_out_seen"
+        ):
+            FlashAttentionImpl._pcp_out_seen = True
+            logger.warning(
+                "PCP_DBG[FA out] global_output_sum=%.4f first=%.4f last=%.4f",
+                global_output.float().sum().item(),
+                global_output.float().flatten()[0].item(),
+                global_output.float().flatten()[-1].item(),
+            )
 
         # Scatter global_output back to local Q positions. kv_restore_idx
         # maps gathered_buf_idx -> global_pos_idx. To go from

@@ -312,9 +312,17 @@ class PCPVirtualRequestManager:
         )
         unpadded = gathered[unpadded_indices]
 
-        # Restore order using pre-computed indices
-        assert self._allgather_restore_idx is not None
-        restored = unpadded[self._allgather_restore_idx]
+        # Restore order using pre-computed indices.
+        # NOTE: Under DualChunkSwap (the partition scheme this manager
+        # uses), the "_allgather_restore_idx" produced by
+        # _setup_restore_indices does NOT yield global-position order —
+        # it yields rank-concatenated order. For PCP attention we want
+        # global-position order, which is exactly what
+        # _setup_kv_restore_indices produces. Reuse that.
+        assert self._kv_restore_idx is not None, (
+            "_kv_restore_idx must be set by partition()"
+        )
+        restored = unpadded[self._kv_restore_idx]
 
         logger.info(
             "PCP restore: local_size=%d, total_size=%d, restored_size=%d",
