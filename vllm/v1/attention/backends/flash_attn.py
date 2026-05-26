@@ -500,6 +500,7 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
 
 class FlashAttentionImpl(AttentionImpl):
     can_return_lse_for_decode: bool = True
+    supports_pcp: bool = True
 
     def __init__(
         self,
@@ -641,9 +642,42 @@ class FlashAttentionImpl(AttentionImpl):
             # and value[:num_actual_tokens] because the reshape_and_cache_flash
             # op uses the slot_mapping's shape to determine the number of
             # actual tokens.
+            #
+            # PCP: each rank computed K, V only for its DualChunkSwap shard.
+            # All-gather across the PCP group and reorder to global token
+            # order so the cache write covers the full sequence on every
+            # rank. attn_metadata.slot_mapping was already gathered+reordered
+            # in _build_attention_metadata, so cache writes land at the
+            # correct global slots.
+            kv_key, kv_value = key, value
+            pcp_kv_restore_idx = getattr(
+                attn_metadata, "pcp_kv_restore_idx", None
+            )
+            if pcp_kv_restore_idx is not None and self.pcp_world_size > 1:
+                from vllm.distributed.parallel_state import get_pcp_group
+
+                pcp_group = get_pcp_group()
+                k_flat = key[:num_actual_tokens].contiguous()
+                v_flat = value[:num_actual_tokens].contiguous()
+                # Pack K and V into one tensor to halve the number of
+                # collectives (mirrors PR #36306's MLA pattern).
+                kv_packed = torch.cat(
+                    [k_flat.flatten(1), v_flat.flatten(1)], dim=-1
+                )
+                kv_packed = pcp_group.all_gather(
+                    kv_packed.contiguous(), dim=0
+                )
+                kv_packed = kv_packed[pcp_kv_restore_idx]
+                k_dim = k_flat.shape[1] * k_flat.shape[2]
+                kv_key = kv_packed[:, :k_dim].view(
+                    -1, k_flat.shape[1], k_flat.shape[2]
+                )
+                kv_value = kv_packed[:, k_dim:].view(
+                    -1, v_flat.shape[1], v_flat.shape[2]
+                )
             reshape_and_cache_flash(
-                key,
-                value,
+                kv_key,
+                kv_value,
                 key_cache,
                 value_cache,
                 attn_metadata.slot_mapping,
