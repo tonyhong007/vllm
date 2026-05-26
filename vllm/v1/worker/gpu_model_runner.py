@@ -1552,6 +1552,29 @@ class GPUModelRunner(
             num_draft_tokens = None
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
+            # PCP: after restore_hidden_states the sampler operates on
+            # the GLOBAL sequence, so emit one logits index per *physical*
+            # request at its global-end position. Without this we sample
+            # one token per virtual request (2 per physical) which then
+            # breaks the bookkeeping loop that iterates over physical
+            # req_ids.
+            if pcp_virtual_to_physical is not None:
+                # Each pair of virtual reqs (head, tail) belongs to one
+                # physical request, in order. The global-end position of
+                # physical req p is the cumulative-sum of physical-request
+                # global scheduled tokens, minus 1.
+                phys_sched_global = np.add.reduceat(
+                    num_scheduled_tokens,
+                    np.arange(0, num_reqs, 2),
+                ) * self.pcp_world_size
+                phys_cumsum = np.cumsum(phys_sched_global)
+                phys_logits = (phys_cumsum - 1).astype(np.int64)
+                logits_indices = torch.from_numpy(phys_logits).to(
+                    query_start_loc.device
+                )
+                num_sampled_tokens = np.ones(
+                    len(phys_sched_global), dtype=np.int32
+                )
         else:
             # Get the number of draft tokens for each request.
             # Iterate over the dictionary rather than all requests since not all
@@ -1720,20 +1743,22 @@ class GPUModelRunner(
                 logits_indices
             )
 
-        # PCP: all-gather slot_mapping across PCP ranks and install a
-        # KV restore index that the attention forward will use to reorder
-        # the all-gathered K/V back to global position order. We do this
-        # once at the metadata-build level (same for all attention layers).
+        # PCP: install the KV restore index on the metadata. Attention
+        # forward will use it to reorder all-gathered K/V into global
+        # position order. We keep slot_mapping per-rank-local (with -1
+        # mask for not-owned positions) so each rank only writes its own
+        # KV shard to its own local cache. The attention forward does
+        # not read from the cache under PCP — it all-gathers Q/K/V at
+        # compute time and runs FA in direct-tensor mode.
         if self.pcp_manager is not None:
-            pcp_group = get_pcp_group()
-            kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
-            cm_base.pcp_kv_restore_idx = kv_restore_idx
-            gathered_slot_mapping = pcp_group.all_gather(
-                slot_mapping_gid_0[:num_tokens].contiguous(), dim=0
+            cm_base.pcp_kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
+            # Block table is indexed by virtual req under PCP. Each pair
+            # of virtual reqs (head, tail) maps to one physical req in
+            # order, so replicate physical entries 2x.
+            phys_block_table = cm_base.block_table_tensor[: num_reqs_padded // 2]
+            cm_base.block_table_tensor = phys_block_table.repeat_interleave(
+                2, dim=0
             )
-            if kv_restore_idx is not None:
-                gathered_slot_mapping = gathered_slot_mapping[kv_restore_idx]
-            cm_base.slot_mapping = gathered_slot_mapping
 
         def _build_attn_group_metadata(
             kv_cache_gid: int,

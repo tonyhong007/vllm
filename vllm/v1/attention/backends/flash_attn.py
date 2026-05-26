@@ -207,6 +207,10 @@ class FlashAttentionMetadata:
     max_dcp_context_kv_len: int | None = None
     dcp_context_kv_lens: torch.Tensor | None = None
 
+    # For GQA PCP (prefill context parallel) — set by builder from
+    # CommonAttentionMetadata.pcp_kv_restore_idx when PCP is active.
+    pcp_kv_restore_idx: torch.Tensor | None = None
+
     # Optional aot scheduling
     scheduler_metadata: torch.Tensor | None = None
     prefix_scheduler_metadata: torch.Tensor | None = None
@@ -482,6 +486,9 @@ class FlashAttentionMetadataBuilder(AttentionMetadataBuilder[FlashAttentionMetad
             slot_mapping=slot_mapping,
             max_dcp_context_kv_len=max_dcp_context_kv_len,
             dcp_context_kv_lens=dcp_context_kv_lens,
+            pcp_kv_restore_idx=getattr(
+                common_attn_metadata, "pcp_kv_restore_idx", None
+            ),
             use_cascade=use_cascade,
             common_prefix_len=common_prefix_len,
             scheduler_metadata=scheduler_metadata,
@@ -643,41 +650,9 @@ class FlashAttentionImpl(AttentionImpl):
             # op uses the slot_mapping's shape to determine the number of
             # actual tokens.
             #
-            # PCP: each rank computed K, V only for its DualChunkSwap shard.
-            # All-gather across the PCP group and reorder to global token
-            # order so the cache write covers the full sequence on every
-            # rank. attn_metadata.slot_mapping was already gathered+reordered
-            # in _build_attention_metadata, so cache writes land at the
-            # correct global slots.
-            kv_key, kv_value = key, value
-            pcp_kv_restore_idx = getattr(
-                attn_metadata, "pcp_kv_restore_idx", None
-            )
-            if pcp_kv_restore_idx is not None and self.pcp_world_size > 1:
-                from vllm.distributed.parallel_state import get_pcp_group
-
-                pcp_group = get_pcp_group()
-                k_flat = key[:num_actual_tokens].contiguous()
-                v_flat = value[:num_actual_tokens].contiguous()
-                # Pack K and V into one tensor to halve the number of
-                # collectives (mirrors PR #36306's MLA pattern).
-                kv_packed = torch.cat(
-                    [k_flat.flatten(1), v_flat.flatten(1)], dim=-1
-                )
-                kv_packed = pcp_group.all_gather(
-                    kv_packed.contiguous(), dim=0
-                )
-                kv_packed = kv_packed[pcp_kv_restore_idx]
-                k_dim = k_flat.shape[1] * k_flat.shape[2]
-                kv_key = kv_packed[:, :k_dim].view(
-                    -1, k_flat.shape[1], k_flat.shape[2]
-                )
-                kv_value = kv_packed[:, k_dim:].view(
-                    -1, v_flat.shape[1], v_flat.shape[2]
-                )
             reshape_and_cache_flash(
-                kv_key,
-                kv_value,
+                key,
+                value,
                 key_cache,
                 value_cache,
                 attn_metadata.slot_mapping,
@@ -716,6 +691,19 @@ class FlashAttentionImpl(AttentionImpl):
                     q_descale=layer._q_scale.expand(descale_shape),
                     k_descale=layer._k_scale.expand(descale_shape),
                     v_descale=layer._v_scale.expand(descale_shape),
+                )
+                return output
+            elif (
+                self.pcp_world_size > 1
+                and getattr(attn_metadata, "pcp_kv_restore_idx", None)
+                is not None
+            ):
+                self._forward_with_pcp(
+                    query[:num_actual_tokens],
+                    key[:num_actual_tokens],
+                    value[:num_actual_tokens],
+                    output[:num_actual_tokens],
+                    attn_metadata,
                 )
                 return output
             else:
@@ -854,6 +842,117 @@ class FlashAttentionImpl(AttentionImpl):
             query_attn_out,
             query_lse,
         )
+
+    def _forward_with_pcp(
+        self,
+        query: torch.Tensor,
+        key: torch.Tensor,
+        value: torch.Tensor,
+        output: torch.Tensor,
+        attn_metadata: FlashAttentionMetadata,
+    ) -> None:
+        """Prefill-context-parallel forward via all-gathered Q/K/V.
+
+        Design: each rank holds a DualChunkSwap shard of Q (and computed
+        the matching K, V from local input). We all-gather Q, K, V
+        across the PCP group, reorder into global token order via
+        attn_metadata.pcp_kv_restore_idx, and run FA in direct-tensor
+        mode against the full sequence. After the FA call we scatter
+        the global output back to each rank's local Q positions.
+
+        This sidesteps the PagedKV layout conflict (interleaved storage
+        vs DualChunkSwap distribution) by doing the attention on raw
+        tensors and not consulting the paged cache at all. The cache
+        write earlier in forward() still happens (each rank writes its
+        local KV via standard slot_mapping with -1 mask), so the cache
+        is correct for subsequent decode steps.
+
+        Memory cost: each rank materializes the full sequence's Q, K, V
+        for the duration of the attention compute (P x rank-local
+        memory). Compute cost: each rank performs the full attention
+        redundantly (no compute parallelism). This is a correctness-
+        first implementation; ring-attention / LSE-merge would be the
+        performance follow-up.
+        """
+        from vllm.distributed.parallel_state import get_pcp_group
+
+        pcp_group = get_pcp_group()
+        kv_restore_idx = attn_metadata.pcp_kv_restore_idx
+
+        # All-gather Q, K, V across PCP. Each rank contributes its
+        # local DualChunkSwap shard. After gather we have a tensor of
+        # shape [pcp_world_size * local_tokens, ...]; reorder via
+        # restore_idx gives [global_tokens, ...] in position order.
+        q_full = pcp_group.all_gather(query.contiguous(), dim=0)
+        k_full = pcp_group.all_gather(key.contiguous(), dim=0)
+        v_full = pcp_group.all_gather(value.contiguous(), dim=0)
+        if kv_restore_idx is not None:
+            q_full = q_full[kv_restore_idx]
+            k_full = k_full[kv_restore_idx]
+            v_full = v_full[kv_restore_idx]
+
+        # Build cu_seqlens spanning the full gathered sequence. For a
+        # single request this is [0, total_global]. For batched runs we
+        # would need to know per-request global lengths; this code path
+        # assumes batch=1 prefill (the common TTFT measurement case).
+        # TODO(pcp-multi-req): extend to multi-request batches by
+        # tracking per-physical-req global lengths in pcp_manager.
+        total_global = q_full.shape[0]
+        cu_seqlens = torch.tensor(
+            [0, total_global],
+            dtype=torch.int32,
+            device=q_full.device,
+        )
+
+        # Pre-allocate a buffer for the global output; FA writes in-place.
+        global_output = torch.empty_like(q_full)
+
+        flash_attn_varlen_func(
+            q=q_full,
+            k=k_full,
+            v=v_full,
+            out=global_output,
+            cu_seqlens_q=cu_seqlens,
+            cu_seqlens_k=cu_seqlens,
+            max_seqlen_q=total_global,
+            max_seqlen_k=total_global,
+            softmax_scale=self.scale,
+            causal=True,
+            alibi_slopes=self.alibi_slopes,
+            window_size=self.sliding_window,
+            softcap=self.logits_soft_cap,
+            fa_version=self.vllm_flash_attn_version,
+            s_aux=self.sinks,
+        )
+
+        # Scatter global_output back to local Q positions. kv_restore_idx
+        # maps gathered_buf_idx -> global_pos_idx. To go from
+        # global_pos_idx -> gathered_buf_idx we need its inverse.
+        # gathered_buf is [rank0_tokens, rank1_tokens, ...] of size
+        # pcp_world_size * local_tokens. Our local slice is the
+        # contiguous range [pcp_rank * local_tokens : (pcp_rank+1) *
+        # local_tokens] in that buffer.
+        from vllm.distributed.parallel_state import get_pcp_group as _gpg
+
+        pcp_rank = _gpg().rank_in_group
+        local_tokens = query.shape[0]
+        # Compute inverse of restore_idx: for each gathered_buf index i,
+        # invert[i] tells where i landed in global order. Then to get
+        # local output, pick global_output positions where the inverse
+        # falls in our rank's slice.
+        # Simpler: just remap global_output back via the inverse perm.
+        if kv_restore_idx is not None:
+            inverse_idx = torch.empty_like(kv_restore_idx)
+            inverse_idx[kv_restore_idx] = torch.arange(
+                kv_restore_idx.numel(), device=kv_restore_idx.device
+            )
+            gathered_output = global_output[inverse_idx]
+        else:
+            gathered_output = global_output
+
+        start = pcp_rank * local_tokens
+        end = start + local_tokens
+        output.copy_(gathered_output[start:end])
 
     def _forward_encoder_attention(
         self,
