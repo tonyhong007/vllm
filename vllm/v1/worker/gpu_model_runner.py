@@ -44,6 +44,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_pcp_group,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -157,6 +158,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.pcp_virtual_request import PCPVirtualRequestManager
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -315,8 +317,26 @@ class GPUModelRunner(
         self.calculate_kv_scales = self.cache_config.calculate_kv_scales
         self.dcp_world_size = self.parallel_config.decode_context_parallel_size
         self.dcp_rank = 0 if self.dcp_world_size <= 1 else get_dcp_group().rank_in_group
+        self.pcp_world_size = self.parallel_config.prefill_context_parallel_size
+        self.pcp_rank = 0 if self.pcp_world_size <= 1 else get_pcp_group().rank_in_group
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
         self.max_num_reqs = scheduler_config.max_num_seqs
+
+        # PCP Virtual Request Manager (initialized only when pcp_world_size > 1)
+        self.pcp_manager: PCPVirtualRequestManager | None = None
+        if self.pcp_world_size > 1:
+            self.pcp_manager = PCPVirtualRequestManager(
+                pcp_world_size=self.pcp_world_size,
+                pcp_rank=self.pcp_rank,
+                max_num_reqs=self.max_num_reqs,
+                max_num_batched_tokens=self.max_num_tokens,
+                device=self.device,
+            )
+            logger.info(
+                "PCP enabled: world_size=%d, rank=%d",
+                self.pcp_world_size,
+                self.pcp_rank,
+            )
 
         # Broadcast PP output for external_launcher (torchrun)
         # to make sure we are synced across pp ranks
@@ -1303,6 +1323,8 @@ class GPUModelRunner(
         self,
         scheduler_output: "SchedulerOutput",
         num_scheduled_tokens: np.ndarray,
+        pcp_virtual_num_computed: np.ndarray | None = None,
+        pcp_virtual_to_physical: np.ndarray | None = None,
     ) -> tuple[
         torch.Tensor,
         SpecDecodeMetadata | None,
@@ -1311,19 +1333,35 @@ class GPUModelRunner(
         :return: tuple[
             logits_indices, spec_decode_metadata,
         ]
+
+        Args:
+            scheduler_output: The scheduler output.
+            num_scheduled_tokens: Token counts per (virtual) request.
+            pcp_virtual_num_computed: Starting global positions per virtual
+                request. Used for position computation under PCP.
+            pcp_virtual_to_physical: Maps virtual req idx to physical req idx.
+                Used for block table / token_ids lookups under PCP.
         """
-        total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        total_num_scheduled_tokens = int(num_scheduled_tokens.sum())
         assert total_num_scheduled_tokens > 0
-        num_reqs = self.input_batch.num_reqs
-        assert num_reqs > 0
+        num_reqs = len(num_scheduled_tokens)  # May be virtual reqs under PCP
+        num_physical_reqs = self.input_batch.num_reqs
+        assert num_physical_reqs > 0
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        self.input_batch.block_table.commit_block_table(num_physical_reqs)
 
-        # Get request indices.
+        # Get request indices (virtual req indices under PCP).
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
+
+        # For physical request lookups (block table, token_ids, etc.) we
+        # need to translate virtual req idx -> physical req idx under PCP.
+        if pcp_virtual_to_physical is not None:
+            physical_req_indices = pcp_virtual_to_physical[req_indices]
+        else:
+            physical_req_indices = req_indices
 
         # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
         # arange: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
@@ -1331,11 +1369,19 @@ class GPUModelRunner(
 
         # Get positions for slot_mapping, token_indices, and RoPE.
         positions_np = self.positions.np[:total_num_scheduled_tokens]
-        np.add(
-            self.input_batch.num_computed_tokens_cpu[req_indices],
-            arange,
-            out=positions_np,
-        )
+        if pcp_virtual_num_computed is not None:
+            # PCP: position = virtual_num_computed[virtual_req] + local_arange
+            np.add(
+                pcp_virtual_num_computed[req_indices],
+                arange,
+                out=positions_np,
+            )
+        else:
+            np.add(
+                self.input_batch.num_computed_tokens_cpu[req_indices],
+                arange,
+                out=positions_np,
+            )
 
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
@@ -1351,8 +1397,10 @@ class GPUModelRunner(
         # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
         # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
         # where M is the max_model_len.
+        # Under PCP, token_ids_cpu is indexed by *physical* request id.
         token_indices = (
-            positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            positions_np
+            + physical_req_indices * self.input_batch.token_ids_cpu.shape[1]
         )
         token_indices_tensor = torch.from_numpy(token_indices)
 
@@ -1379,11 +1427,21 @@ class GPUModelRunner(
         # spots in the GpuModelRunner's pre-allocated prompt_embeds tensor.
         if self.input_batch.req_prompt_embeds:
             output_idx = 0
-            for req_idx in range(num_reqs):
-                num_sched = num_scheduled_tokens[req_idx]
+            for vreq_idx in range(num_reqs):
+                num_sched = num_scheduled_tokens[vreq_idx]
+
+                # Map virtual req -> physical req under PCP.
+                if pcp_virtual_to_physical is not None:
+                    phys_req_idx = int(pcp_virtual_to_physical[vreq_idx])
+                    start_pos = int(pcp_virtual_num_computed[vreq_idx])
+                else:
+                    phys_req_idx = vreq_idx
+                    start_pos = int(
+                        self.input_batch.num_computed_tokens_cpu[phys_req_idx]
+                    )
 
                 # Skip if this request doesn't have embeddings
-                if req_idx not in self.input_batch.req_prompt_embeds:
+                if phys_req_idx not in self.input_batch.req_prompt_embeds:
                     output_idx += num_sched
                     continue
 
@@ -1392,8 +1450,7 @@ class GPUModelRunner(
                     output_idx += num_sched
                     continue
 
-                req_embeds = self.input_batch.req_prompt_embeds[req_idx]
-                start_pos = self.input_batch.num_computed_tokens_cpu[req_idx]
+                req_embeds = self.input_batch.req_prompt_embeds[phys_req_idx]
 
                 # Skip if trying to read beyond available embeddings
                 if start_pos >= req_embeds.shape[0]:
@@ -1412,7 +1469,11 @@ class GPUModelRunner(
 
                 output_idx += num_sched
 
-        self.input_batch.block_table.compute_slot_mapping(req_indices, positions_np)
+        # Under PCP, use physical_req_indices for block-table lookups (block
+        # table is indexed by physical request id).
+        self.input_batch.block_table.compute_slot_mapping(
+            physical_req_indices, positions_np
+        )
         self.input_batch.block_table.commit_slot_mapping(total_num_scheduled_tokens)
 
         # Prepare the attention metadata.
@@ -1424,21 +1485,37 @@ class GPUModelRunner(
         self.query_start_loc.copy_to_gpu()
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
-        self.seq_lens.np[:num_reqs] = (
-            self.input_batch.num_computed_tokens_cpu[:num_reqs] + num_scheduled_tokens
-        )
+        # seq_lens = num_computed + num_scheduled for each (virtual) request.
+        # Under PCP virtual requests use the per-shard num_computed.
+        if pcp_virtual_num_computed is not None:
+            self.seq_lens.np[:num_reqs] = (
+                pcp_virtual_num_computed[:num_reqs] + num_scheduled_tokens
+            )
+        else:
+            self.seq_lens.np[:num_reqs] = (
+                self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                + num_scheduled_tokens
+            )
         # Fill unused with 0 for full cuda graph mode.
         self.seq_lens.np[num_reqs:].fill(0)
         self.seq_lens.copy_to_gpu()
 
-        num_tokens = [self.requests[r].num_tokens for r in self.input_batch.req_ids]
-        num_tokens_np = np.array(num_tokens, dtype=np.int32)
-
-        # Record which requests should not be sampled,
-        # so that we could clear the sampled tokens before returning
-        self.discard_request_mask.np[:num_reqs] = (
-            self.seq_lens.np[:num_reqs] < num_tokens_np
-        )
+        # discard_request_mask: with PCP virtual requests, each virtual req
+        # has partial seq_lens by design — don't discard based on
+        # seq_lens < num_tokens. Hidden-state restore later assembles the
+        # full sequence for sampling.
+        if pcp_virtual_to_physical is not None:
+            self.discard_request_mask.np[:num_reqs] = False
+        else:
+            num_tokens = [
+                self.requests[r].num_tokens for r in self.input_batch.req_ids
+            ]
+            num_tokens_np = np.array(num_tokens, dtype=np.int32)
+            # Record which requests should not be sampled,
+            # so that we could clear the sampled tokens before returning
+            self.discard_request_mask.np[:num_reqs] = (
+                self.seq_lens.np[:num_reqs] < num_tokens_np
+            )
         self.discard_request_mask.copy_to_gpu(num_reqs)
 
         # Copy the tensors to the GPU.
@@ -1642,6 +1719,21 @@ class GPUModelRunner(
             cm_base.logits_indices_padded = self._prepare_kv_sharing_fast_prefill(
                 logits_indices
             )
+
+        # PCP: all-gather slot_mapping across PCP ranks and install a
+        # KV restore index that the attention forward will use to reorder
+        # the all-gathered K/V back to global position order. We do this
+        # once at the metadata-build level (same for all attention layers).
+        if self.pcp_manager is not None:
+            pcp_group = get_pcp_group()
+            kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
+            cm_base.pcp_kv_restore_idx = kv_restore_idx
+            gathered_slot_mapping = pcp_group.all_gather(
+                slot_mapping_gid_0[:num_tokens].contiguous(), dim=0
+            )
+            if kv_restore_idx is not None:
+                gathered_slot_mapping = gathered_slot_mapping[kv_restore_idx]
+            cm_base.slot_mapping = gathered_slot_mapping
 
         def _build_attn_group_metadata(
             kv_cache_gid: int,
@@ -3000,12 +3092,35 @@ class GPUModelRunner(
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
                 num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+                # PCP: partition each physical request into 2 virtual
+                # requests (head + tail) via DualChunkSwap. After this
+                # call num_scheduled_tokens_np represents per-virtual-req
+                # counts on this rank.
+                pcp_virtual_num_computed = None
+                pcp_virtual_to_physical = None
+                if self.pcp_manager is not None:
+                    (
+                        num_scheduled_tokens_np,
+                        pcp_virtual_num_computed,
+                        pcp_virtual_to_physical,
+                    ) = self.pcp_manager.partition(
+                        num_scheduled_tokens_np,
+                        self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                    )
+                    num_reqs = len(num_scheduled_tokens_np)  # 2x physical
+                    num_tokens_unpadded = int(num_scheduled_tokens_np.sum())
+                    max_num_scheduled_tokens = int(
+                        num_scheduled_tokens_np.max()
+                    )
+
                 (
                     logits_indices,
                     spec_decode_metadata,
                 ) = self._prepare_inputs(
                     scheduler_output,
                     num_scheduled_tokens_np,
+                    pcp_virtual_num_computed=pcp_virtual_num_computed,
+                    pcp_virtual_to_physical=pcp_virtual_to_physical,
                 )
 
                 cascade_attn_prefix_lens = None
@@ -3147,6 +3262,17 @@ class GPUModelRunner(
                 # Common case.
                 hidden_states = model_output
                 aux_hidden_states = None
+
+            # PCP: gather hidden states across PCP ranks and reorder to
+            # global position order for sampling. After this call each
+            # rank has the full sequence's hidden states.
+            if self.pcp_manager is not None and not isinstance(
+                hidden_states, IntermediateTensors
+            ):
+                hidden_states = self.pcp_manager.restore_hidden_states(
+                    hidden_states
+                )
+                # TODO(pcp+aux): aux_hidden_states gather is not handled yet.
 
             if not self.broadcast_pp_output:
                 # Common case.
