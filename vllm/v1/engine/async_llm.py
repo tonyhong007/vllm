@@ -133,6 +133,8 @@ class AsyncLLM(EngineClient):
         # Concurrent Sage ingestion path:
         # register a parent output stream once per parent request id.
         self.concurrent_parent_output_registered: set[str] = set()
+        self._sage_child_parents: dict[str, str] = {}
+        self._sage_aborted_parents: set[str] = set()
 
         # EngineCore (starts the engine in background process).
         self.engine_core = EngineCoreClient.make_async_mp_client(
@@ -332,6 +334,10 @@ class AsyncLLM(EngineClient):
                     "(propagated as parent_request_id)."
                 )
 
+            if parent_request_id in self._sage_aborted_parents:
+                raise ValueError(f"SAGE parent {parent_request_id} was aborted; reject late sibling")
+            self._sage_child_parents[request.request_id] = parent_request_id
+
             if parent_request_id not in self.concurrent_parent_output_registered:
                 parent_output_request = copy(request)
                 parent_output_request.request_id = parent_request_id
@@ -424,6 +430,7 @@ class AsyncLLM(EngineClient):
                 "prompt logprobs"
             )
 
+        finished = False
         try:
             # We start the output_handler on the first call to generate() so
             # we can call __init__ before the event loop, which enables us
@@ -468,13 +475,16 @@ class AsyncLLM(EngineClient):
                 # own request cleanup based on finished.
                 finished = out.finished
                 assert isinstance(out, RequestOutput)
+                if finished and out.request_id in self.concurrent_parent_output_registered:
+                    self._sage_forget_parent(out.request_id)
                 yield out
 
         # If the request is disconnected by the client, generate()
         # is cancelled or the generator is garbage collected. So,
         # we abort the request if we end up here.
         except (asyncio.CancelledError, GeneratorExit):
-            await self.abort(request_id)
+            if not finished:
+                await self.abort(request_id)
             if self.log_requests:
                 logger.info("Request %s aborted.", request_id)
             raise
@@ -580,11 +590,42 @@ class AsyncLLM(EngineClient):
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
+        parents = {self._sage_child_parents[rid] for rid in request_ids if rid in self._sage_child_parents}
+        parents.update(rid for rid in request_ids if rid in self.concurrent_parent_output_registered)
+        sage_ids = set(parents)
+        sage_ids.update(cid for cid, pid in self._sage_child_parents.items() if pid in parents)
+        request_ids = list(set(request_ids) | sage_ids)
+        for parent in parents:
+            self._sage_aborted_parents.add(parent)
+            self._sage_forget_parent(parent)
         all_request_ids = self.output_processor.abort_requests(request_ids)
-        await self.engine_core.abort_requests_async(all_request_ids)
+        # The primary chunk's output queue belongs to its PARENT, and finished
+        # chunks have left OutputProcessor already. Forward the full SAGE group.
+        await self.engine_core.abort_requests_async(list(set(all_request_ids) | sage_ids))
 
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))
+
+    def _sage_forget_parent(self, parent_id: str) -> None:
+        self.concurrent_parent_output_registered.discard(parent_id)
+        for child in [cid for cid, pid in self._sage_child_parents.items() if pid == parent_id]:
+            self._sage_child_parents.pop(child, None)
+
+
+    async def sage_native_session(self, action, session=None, tokens=None, offset=None, source=None):
+        return await self.engine_core.call_utility_async(
+            'sage_native_session', action, session, tokens, offset, source)
+
+    async def sage_debug_state(self):
+        state = await self.engine_core.call_utility_async("sage_debug_state")
+        # This diagnostic is intentionally limited to the single-engine harness.
+        if not isinstance(state, dict):
+            raise RuntimeError("SAGE idle diagnostics require a single engine")
+        frontend = {"output_requests": len(self.output_processor.request_states),
+                    "parent_outputs": len(self.concurrent_parent_output_registered),
+                    "child_mappings": len(self._sage_child_parents)}
+        return {**state, "frontend": frontend,
+                "idle": state["idle"] and not any(frontend.values())}
 
     async def pause_generation(
         self,

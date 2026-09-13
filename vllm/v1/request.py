@@ -52,7 +52,14 @@ class Request:
         total_chunks: int | None = None,
         parent_total_tokens: int | None = None,
         query_token_count: int = 0,
+        sage_repair_ranges: list[tuple[int, int]] | None = None,
+        sage_batch_id: int | None = None,
+        sage_batch_size: int | None = None,
         home_kv_address: str | None = None,
+        partition_strategy: str | None = None,
+        num_partitions: int | None = None,
+        pin_session: str | None = None,
+        pin_release: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -131,6 +138,14 @@ class Request:
         self.total_chunks = total_chunks
         self.parent_total_tokens = parent_total_tokens
         self.home_kv_address = home_kv_address
+        # SAGE engine-side smart partitioning (per-submission directive).
+        self.partition_strategy = partition_strategy
+        self.num_partitions = num_partitions
+        # SAGE prefix pinning (gated by SAGE_PREFIX_PIN). pin_session: pin this
+        # request's prefix blocks under the session on finish; pin_release: drop
+        # the session's pin (terminal step).
+        self.pin_session = pin_session
+        self.pin_release = pin_release
         # State
         # The number of tokens with prefix cache hits.
         self.num_cached_tokens = -1
@@ -168,6 +183,10 @@ class Request:
         # Number of query/suffix tokens in the last chunk that should always
         # be recomputed during blending (excluded from diff_k selection).
         self.query_token_count: int = query_token_count
+        # Optional accumulated candidate ranges for deferred repair.
+        self.sage_repair_ranges = sage_repair_ranges
+        self.sage_batch_id = sage_batch_id
+        self.sage_batch_size = sage_batch_size
 
     @classmethod
     def from_engine_core_request(
@@ -197,7 +216,14 @@ class Request:
             total_chunks=request.total_chunks,
             parent_total_tokens=request.parent_total_tokens,
             query_token_count=request.query_token_count or 0,
+            sage_repair_ranges=request.sage_repair_ranges,
+            sage_batch_id=request.sage_batch_id,
+            sage_batch_size=request.sage_batch_size,
             home_kv_address=request.home_kv_address,
+            partition_strategy=request.partition_strategy,
+            num_partitions=request.num_partitions,
+            pin_session=request.pin_session,
+            pin_release=request.pin_release,
         )
 
     def append_output_token_ids(

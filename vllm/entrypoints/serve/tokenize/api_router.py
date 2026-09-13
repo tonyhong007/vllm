@@ -7,6 +7,7 @@ from http import HTTPStatus
 from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
 from typing_extensions import assert_never
 
 from vllm.entrypoints.openai.api_server import validate_json_request
@@ -14,6 +15,7 @@ from vllm.entrypoints.openai.protocol import (
     DetokenizeRequest,
     DetokenizeResponse,
     ErrorResponse,
+    TokenizeChatRequest,
     TokenizeRequest,
     TokenizeResponse,
 )
@@ -31,6 +33,28 @@ def tokenization(request: Request) -> OpenAIServingTokenization:
 
 
 router = APIRouter()
+
+
+class TokenizeChatBatchRequest(BaseModel):
+    requests: list[TokenizeChatRequest] = Field(min_length=1, max_length=64)
+
+
+@router.post("/tokenize_batch", dependencies=[Depends(validate_json_request)])
+@with_cancellation
+async def tokenize_batch(request: TokenizeChatBatchRequest, raw_request: Request):
+    """Count several chats with the same renderer as /tokenize, in one HTTP call.
+
+    Counts only: do not serialize complete token-ID arrays back to a controller
+    that only needs an admission footprint. No GPU work or custom callables.
+    """
+    handler = tokenization(raw_request)
+    results = []
+    for item in request.requests:
+        result = await handler.create_tokenize(item, raw_request)
+        if isinstance(result, ErrorResponse):
+            return JSONResponse(content=result.model_dump(), status_code=result.error.code)
+        results.append({"count": result.count, "max_model_len": result.max_model_len})
+    return JSONResponse(content={"results": results})
 
 
 @router.post(

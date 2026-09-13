@@ -1798,6 +1798,7 @@ class LLM:
             chunk_id,
             _position,
             _total_chunks,
+            partition_strategy,
         ) = self._extract_request_metadata(prompt)
 
         if request_id is None:
@@ -1806,8 +1807,15 @@ class LLM:
             base_request_id = request_id
 
         if request_type == "concurrent":
-            assert chunk_id is not None
-            engine_request_id = f"{base_request_id}_chunk_{chunk_id}"
+            if partition_strategy is not None:
+                # Engine-partition segment: unique per submission, parent =
+                # base_request_id. The engine buffers it and synthesizes the
+                # physical sub-chunks (named *_chunk_*) under the parent.
+                seg = _position if _position is not None else 0
+                engine_request_id = f"{base_request_id}_seg_{seg}"
+            else:
+                assert chunk_id is not None
+                engine_request_id = f"{base_request_id}_chunk_{chunk_id}"
         else:
             engine_request_id = base_request_id
 
@@ -1833,15 +1841,21 @@ class LLM:
 
     def _extract_request_metadata(
         self, prompt: PromptType
-    ) -> tuple[RequestType, str | None, int | None, int | None, int | None]:
+    ) -> tuple[
+        RequestType, str | None, int | None, int | None, int | None, str | None
+    ]:
         request_type: RequestType = "sequential"
         request_id: str | None = None
         chunk_id: int | None = None
         position: int | None = None
         total_chunks: int | None = None
+        partition_strategy: str | None = None
 
         if not isinstance(prompt, dict):
-            return request_type, request_id, chunk_id, position, total_chunks
+            return (
+                request_type, request_id, chunk_id, position, total_chunks,
+                partition_strategy,
+            )
 
         if "request_type" in prompt and prompt["request_type"] is not None:
             raw_request_type = str(prompt["request_type"]).lower()
@@ -1874,40 +1888,67 @@ class LLM:
                 raise ValueError("total_chunks must be greater than 0.")
             total_chunks = raw_total_chunks
 
+        if "partition_strategy" in prompt and prompt["partition_strategy"] is not None:
+            raw_ps = str(prompt["partition_strategy"]).lower()
+            if raw_ps not in ("uniform", "smart"):
+                raise ValueError(
+                    "partition_strategy must be 'uniform' or 'smart'."
+                )
+            partition_strategy = raw_ps
+
         if request_type == "concurrent":
             if request_id is None:
                 raise ValueError(
                     "concurrent requests must provide request_id in the prompt."
                 )
-            if chunk_id is None:
-                raise ValueError(
-                    "concurrent requests must provide chunk_id."
-                )
-            if position is None:
-                raise ValueError(
-                    "concurrent requests must provide position."
-                )
-            if total_chunks is None:
-                raise ValueError(
-                    "concurrent requests must provide total_chunks."
-                )
-            if position < 0 or position >= total_chunks:
-                raise ValueError(
-                    "position must be in the range [0, total_chunks)."
-                )
+            if partition_strategy is not None:
+                # Engine-partition submission: the engine splits this submission
+                # into num_partitions sub-chunks. chunk_id must be absent;
+                # total_chunks/position are the segment count/index (optional;
+                # omit for a single submission).
+                if chunk_id is not None:
+                    raise ValueError(
+                        "partition requests must not supply chunk_id."
+                    )
+                if total_chunks is not None and position is None:
+                    raise ValueError(
+                        "multi-submission partition requests must provide "
+                        "position (the submission index)."
+                    )
+            else:
+                if chunk_id is None:
+                    raise ValueError(
+                        "concurrent requests must provide chunk_id."
+                    )
+                if position is None:
+                    raise ValueError(
+                        "concurrent requests must provide position."
+                    )
+                if total_chunks is None:
+                    raise ValueError(
+                        "concurrent requests must provide total_chunks."
+                    )
+                if position < 0 or position >= total_chunks:
+                    raise ValueError(
+                        "position must be in the range [0, total_chunks)."
+                    )
         else:
             if (
                 request_id is not None
                 or chunk_id is not None
                 or position is not None
                 or total_chunks is not None
+                or partition_strategy is not None
             ):
                 raise ValueError(
                     "sequential requests must not include request_id, "
-                    "chunk_id, position, or total_chunks."
+                    "chunk_id, position, total_chunks, or partition_strategy."
                 )
 
-        return request_type, request_id, chunk_id, position, total_chunks
+        return (
+            request_type, request_id, chunk_id, position, total_chunks,
+            partition_strategy,
+        )
 
     def _should_return_early_for_incomplete_concurrent_submission(
         self, prompts: PromptType | Sequence[PromptType] | DataPrompt
@@ -1921,15 +1962,23 @@ class LLM:
 
         for prompt in prompts:
             has_prompt = True
-            request_type, request_id, chunk_id, position, total_chunks = (
-                self._extract_request_metadata(prompt)
-            )
+            (
+                request_type, request_id, chunk_id, position, total_chunks,
+                partition_strategy,
+            ) = self._extract_request_metadata(prompt)
             if request_type != "concurrent":
                 return False
 
             assert request_id is not None
-            assert chunk_id is not None and total_chunks is not None
-            assert position is not None
+            # Engine-partition submissions reuse total_chunks=#submissions and
+            # position=submission index. Single submission omits both (M=1).
+            if partition_strategy is not None:
+                if total_chunks is None:
+                    return False  # single submission -> run now, don't wait
+                position = position if position is not None else 0
+            else:
+                assert chunk_id is not None and total_chunks is not None
+                assert position is not None
             touched_request_ids.add(request_id)
 
             expected_total = self._concurrent_expected_total_chunks.get(request_id)

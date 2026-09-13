@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import inspect
+import os
 from collections.abc import Callable
 from functools import wraps
 
@@ -9,6 +10,13 @@ from vllm.distributed.kv_transfer import (
     has_kv_transfer_group,
     is_v1_kv_transfer_group,
 )
+
+# SAGE: skip the per-layer wait/save hooks entirely on steps where the
+# connector reports no layerwise work in flight (the hooks are provably
+# no-ops then). With a connector attached this wrapper otherwise costs
+# ~1-2ms of pure Python per step (context lookup + 2 delegated calls x
+# n_layers), paid by EVERY request on EVERY step. Opt-in.
+_SAGE_SKIP_IDLE_HOOKS = os.environ.get("SAGE_SKIP_IDLE_HOOKS", "0") == "1"
 
 
 def maybe_transfer_kv_layer(func: Callable) -> Callable:
@@ -36,6 +44,11 @@ def maybe_transfer_kv_layer(func: Callable) -> Callable:
     @wraps(func)
     def wrapper(*args, **kwargs):
         if not has_kv_transfer_group() or not is_v1_kv_transfer_group():
+            return func(*args, **kwargs)
+
+        if _SAGE_SKIP_IDLE_HOOKS and getattr(
+            get_kv_transfer_group(), "sage_layerwise_idle", False
+        ):
             return func(*args, **kwargs)
 
         layer_name: str = args[layer_name_index]

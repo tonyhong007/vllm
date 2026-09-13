@@ -686,6 +686,31 @@ if envs.VLLM_SERVER_DEV_MODE:
         )
         return Response(status_code=200)
 
+    @router.get("/sage/state")
+    async def sage_state(raw_request: Request):
+        """Read-only, engine-loop idle snapshot for local SAGE regressions.
+
+        Dev-mode only, just like the cache-reset endpoint. No cache mutation.
+        """
+        return JSONResponse(content=await engine_client(raw_request).sage_debug_state())
+
+    @router.post("/sage/pin_lease")
+    async def sage_pin_lease(raw_request: Request):
+        raise HTTPException(status_code=410, detail=
+            "Lease admission is retired; use /sage/native_session")
+
+    @router.post("/sage/native_session")
+    async def sage_native_session(raw_request: Request):
+        """Dev-mode-only primitive append/status interface for the prototype."""
+        body = await raw_request.json()
+        try:
+            result = await engine_client(raw_request).sage_native_session(
+                body['action'], body.get('session'), body.get('tokens'), body.get('offset'),
+                body.get('source'))
+        except (ValueError, KeyError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return JSONResponse(content=result)
+
     @router.post("/reset_mm_cache")
     async def reset_mm_cache(raw_request: Request):
         """

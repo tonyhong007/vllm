@@ -131,6 +131,11 @@ class LLMEngine:
         # Track parent output registration for concurrent chunk requests so
         # exactly one user-visible output state is created per parent request.
         self.concurrent_parent_output_registered: set[str] = set()
+        # Driver-side acknowledgement queue for ingestion-only SAGE chunks.
+        # Long-lived streaming parents can receive a few children at a time;
+        # the benchmark needs to know when that arrival window has finished
+        # prefill even though child outputs are intentionally user-invisible.
+        self.sage_finished_chunk_ids: set[str] = set()
 
         if self.external_launcher_dp:
             # If we use DP in external launcher mode, we reuse the
@@ -314,6 +319,9 @@ class LLMEngine:
         with record_function_or_nullcontext("llm_engine step: get_output"):
             outputs = self.engine_core.get_output()
 
+        if outputs.sage_finished_chunks:
+            self.sage_finished_chunk_ids.update(outputs.sage_finished_chunks)
+
         # 1b) SAGE parallel prefill: register any parents that the
         # EngineCore auto-registered (3+ GPU mode where the home GPU
         # has no local chunks to submit via add_request).
@@ -355,6 +363,18 @@ class LLMEngine:
                 self.do_log_stats_with_interval()
 
         return processed_outputs.request_outputs
+
+    def pop_sage_finished_chunk_ids(self) -> set[str]:
+        """Return and clear completed request ids observed by the frontend.
+
+        SAGE concurrent children have no OutputProcessor state, so their
+        completion cannot be observed through ``step()``'s RequestOutputs.
+        This small acknowledgement API lets a streaming client pace the next
+        arrival without prematurely assembling the still-open parent.
+        """
+        finished = self.sage_finished_chunk_ids
+        self.sage_finished_chunk_ids = set()
+        return finished
 
     def start_profile(self):
         self.engine_core.profile(True)

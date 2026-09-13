@@ -188,6 +188,23 @@ class Worker(WorkerBase):
             if hasattr(layer, "kv_cache")
         ]
 
+    def sage_memory_audit(self, reset_peak: str = "0") -> dict:
+        """Opt-in diagnostic only; call at idle boundaries, not during timing."""
+        if os.environ.get("SAGE_MEMORY_AUDIT", "0") != "1":
+            raise RuntimeError("SAGE_MEMORY_AUDIT is disabled")
+        if reset_peak not in ("0", "1"):
+            raise ValueError("reset_peak must be 0 or 1")
+        torch.cuda.synchronize()
+        if reset_peak == "1":
+            torch.cuda.reset_peak_memory_stats()
+        free, total = torch.cuda.mem_get_info()
+        return dict(allocated_bytes=torch.cuda.memory_allocated(),
+                    reserved_bytes=torch.cuda.memory_reserved(),
+                    peak_allocated_bytes=torch.cuda.max_memory_allocated(),
+                    peak_reserved_bytes=torch.cuda.max_memory_reserved(),
+                    free_device_bytes=free, total_device_bytes=total,
+                    note="PyTorch high-water marks include KV pool, weights and scratch; not per-request KV")
+
     def sage_register_per_layer_callback(
         self, sage_engine, layer_name_to_idx: dict,
     ) -> None:
@@ -238,6 +255,47 @@ class Worker(WorkerBase):
             "prompt_len": num_tokens,
             "query_token_count": query_token_count,
         }
+
+    def sage_score_and_partition(
+        self,
+        token_ids: list,
+        num_partitions: int,
+        strategy: str,
+        query_token_count: int = 0,
+    ) -> list | None:
+        """Score ONE submission's tokens with the real model's layer 0 and
+        return partition boundary STARTS [0, c1, ..., c_{K-1}].
+
+        Called via collective_rpc before the engine synthesizes sub-chunks.
+        For multimodal submissions the caller must have stashed the encoder
+        embeddings on the model first (so layer-0 sees real vision embeds).
+        Returns None if the LMCache adapter is unavailable.
+        """
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+        connector = get_kv_transfer_group()
+        adapter = getattr(connector, "_lmcache_engine", None)
+        if adapter is None:
+            return None
+        tok = torch.tensor(list(token_ids), dtype=torch.long)
+        return adapter.sage_score_layer0_partition(
+            tok, int(num_partitions), strategy, int(query_token_count or 0),
+        )
+
+    def sage_score_video_slots(
+        self, token_ids, embeds, is_mm, slot_bounds_tok, K,
+        block=64, delta=0.5, sink_skip=4,
+    ) -> list | None:
+        """Per-slot-boundary cut cost for smart VIDEO partitioning (real
+        layer-0 banded attention with the video embeds stashed)."""
+        from vllm.distributed.kv_transfer import get_kv_transfer_group
+        connector = get_kv_transfer_group()
+        adapter = getattr(connector, "_lmcache_engine", None)
+        if adapter is None or getattr(adapter, "blender", None) is None:
+            return None
+        return adapter.sage_score_slot_costs(
+            token_ids, embeds, is_mm, slot_bounds_tok, int(K),
+            int(block), float(delta), int(sink_skip),
+        )
 
     def sage_run_pipelined_recompute_layer(
         self, parent_id: str, layer_idx: int,

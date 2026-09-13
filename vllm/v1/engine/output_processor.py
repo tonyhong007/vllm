@@ -432,11 +432,26 @@ class OutputProcessor:
             log_stats=self.log_stats,
             stream_interval=self.stream_interval,
         )
+        if (request.sampling_params is not None
+                and (request.sampling_params.extra_args or {}).get('sage_native_session')):
+            req_state._sage_native_input_request = request
         if self._requests_drained.is_set():
             self._requests_drained.clear()
         self.request_states[request_id] = req_state
         if parent_req:
             self.parent_requests[parent_req.request_id] = parent_req
+
+    def _refresh_native_prompt(self, req_state, prompt_token_ids):
+        request = getattr(req_state, '_sage_native_input_request', None)
+        if request is None or not req_state.is_prefilling:
+            raise RuntimeError('Unexpected native input prompt update')
+        request.prompt_token_ids = list(prompt_token_ids)
+        req_state.prompt_token_ids = request.prompt_token_ids
+        req_state.prompt_len = len(prompt_token_ids)
+        req_state.prompt = None  # The original prompt string is no longer complete.
+        req_state.detokenizer = IncrementalDetokenizer.from_new_request(
+            tokenizer=self.tokenizer if request.sampling_params.detokenize else None,
+            request=request)
 
     def process_outputs(
         self,
@@ -474,6 +489,10 @@ class OutputProcessor:
             if req_state is None:
                 # Ignore output for already-aborted request.
                 continue
+
+            native_prompt = engine_core_output.sage_native_prompt_token_ids
+            if native_prompt is not None:
+                self._refresh_native_prompt(req_state, native_prompt)
 
             # 1) Compute stats for this iteration.
             self._update_stats_from_output(

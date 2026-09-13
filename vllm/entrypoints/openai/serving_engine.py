@@ -1234,12 +1234,30 @@ class OpenAIServing:
         if not isinstance(model_extra, dict):
             return {}
 
+        metadata: dict[str, Any] = {}
+
+        # SAGE prefix pinning works on NORMAL (sequential) requests, so extract
+        # these independently of request_type (which is absent for pinned steps).
+        if model_extra.get("pin_session") is not None:
+            metadata["pin_session"] = str(model_extra["pin_session"])
+        if model_extra.get("pin_release") is not None:
+            metadata["pin_release"] = bool(model_extra["pin_release"])
+        if model_extra.get("parent_total_tokens") is not None:
+            try:
+                metadata["parent_total_tokens"] = int(
+                    model_extra["parent_total_tokens"]
+                )
+            except (TypeError, ValueError):
+                pass
+
         raw_request_type = model_extra.get("request_type")
         if raw_request_type is None:
-            return {}
+            # Sequential request: returns {} for legacy traffic (byte-identical),
+            # or just the pin fields for a prefix-pinned step.
+            return metadata
 
         request_type = str(raw_request_type).lower()
-        metadata: dict[str, Any] = {"request_type": request_type}
+        metadata["request_type"] = request_type
 
         if request_type == "concurrent":
             parent_request_id = (

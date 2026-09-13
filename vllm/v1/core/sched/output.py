@@ -52,6 +52,7 @@ class NewRequestData:
     # Chunk boundary positions for GPU-direct blending (e.g., [0, 2770, 4615, ...])
     sage_chunk_boundaries: list[int] | None = None
     query_token_count: int = 0
+    sage_repair_ranges: list[tuple[int, int]] | None = None
 
     @classmethod
     def from_request(
@@ -74,6 +75,7 @@ class NewRequestData:
             sage_blocks_transferred=getattr(request, "sage_blocks_transferred", False),
             sage_chunk_boundaries=getattr(request, "sage_chunk_boundaries", None),
             query_token_count=getattr(request, "query_token_count", 0) or 0,
+            sage_repair_ranges=getattr(request, "sage_repair_ranges", None),
         )
 
     def __repr__(self) -> str:

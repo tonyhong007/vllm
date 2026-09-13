@@ -44,6 +44,7 @@ from vllm.distributed.kv_transfer import get_kv_transfer_group, has_kv_transfer_
 from vllm.distributed.kv_transfer.kv_connector.utils import copy_kv_blocks
 from vllm.distributed.parallel_state import (
     get_dcp_group,
+    get_pcp_group,
     get_pp_group,
     get_tp_group,
     graph_capture,
@@ -157,6 +158,7 @@ from vllm.v1.worker.gpu_input_batch import CachedRequestState, InputBatch
 from vllm.v1.worker.gpu_ubatch_wrapper import UBatchWrapper
 from vllm.v1.worker.kv_connector_model_runner_mixin import KVConnectorModelRunnerMixin
 from vllm.v1.worker.lora_model_runner_mixin import LoRAModelRunnerMixin
+from vllm.v1.worker.pcp_virtual_request import PCPVirtualRequestManager
 from vllm.v1.worker.ubatch_utils import (
     UBatchSlices,
     check_ubatch_thresholds,
@@ -315,8 +317,26 @@ class GPUModelRunner(
         self.calculate_kv_scales = self.cache_config.calculate_kv_scales
         self.dcp_world_size = self.parallel_config.decode_context_parallel_size
         self.dcp_rank = 0 if self.dcp_world_size <= 1 else get_dcp_group().rank_in_group
+        self.pcp_world_size = self.parallel_config.prefill_context_parallel_size
+        self.pcp_rank = 0 if self.pcp_world_size <= 1 else get_pcp_group().rank_in_group
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
         self.max_num_reqs = scheduler_config.max_num_seqs
+
+        # PCP Virtual Request Manager (initialized only when pcp_world_size > 1)
+        self.pcp_manager: PCPVirtualRequestManager | None = None
+        if self.pcp_world_size > 1:
+            self.pcp_manager = PCPVirtualRequestManager(
+                pcp_world_size=self.pcp_world_size,
+                pcp_rank=self.pcp_rank,
+                max_num_reqs=self.max_num_reqs,
+                max_num_batched_tokens=self.max_num_tokens,
+                device=self.device,
+            )
+            logger.info(
+                "PCP enabled: world_size=%d, rank=%d",
+                self.pcp_world_size,
+                self.pcp_rank,
+            )
 
         # Broadcast PP output for external_launcher (torchrun)
         # to make sure we are synced across pp ranks
@@ -1065,6 +1085,48 @@ class GPUModelRunner(
         assert req_state.prompt_token_ids is not None, (
             "M-RoPE requires prompt_token_ids to be available."
         )
+
+        # SAGE concurrent chunk: slice the parent's full M-RoPE for this chunk
+        # instead of recomputing per-chunk. Per-chunk get_mrope_input_positions
+        # restarts the video temporal index at 0 (Qwen2.5-VL) and mishandles
+        # mid-video slices lacking <|vision_start|>, corrupting the chunk KV.
+        # The chunk req_id carries the parent id and parent offset
+        # ("<parent>_chunk_<id>_coff<cs>"); _shared_mrope_positions[parent] holds
+        # the correct full-parent M-RoPE (computed on the un-chunked prompt).
+        rid = req_state.req_id
+        if (
+            os.environ.get("SAGE_CHUNK_PARENT_MROPE", "1") == "1"
+            and isinstance(rid, str)
+            and "_chunk_" in rid
+            and "_coff" in rid
+        ):
+            try:
+                parent_id = rid.split("_chunk_")[0]
+                cs = int(rid.rsplit("_coff", 1)[1])
+                from lmcache.integration.vllm.vllm_v1_adapter import (
+                    LMCacheConnectorV1Impl,
+                )
+                parent_mrope = getattr(
+                    LMCacheConnectorV1Impl, "_shared_mrope_positions", {}
+                ).get(parent_id)
+                clen = len(req_state.prompt_token_ids)
+                if (
+                    parent_mrope is not None
+                    and parent_mrope.ndim == 2
+                    and parent_mrope.shape[1] >= cs + clen
+                ):
+                    sl = parent_mrope[:, cs:cs + clen].to(torch.long).contiguous()
+                    req_state.mrope_positions = sl
+                    req_state.mrope_position_delta = int(sl.max()) + 1 - clen
+                    return
+            except Exception:
+                logger.warning(
+                    "[SAGE] chunk M-RoPE slice failed for req_id=%s; falling "
+                    "back to per-chunk computation",
+                    rid,
+                    exc_info=True,
+                )
+
         mrope_model = cast(SupportsMRoPE, model)
 
         req_state.mrope_positions, req_state.mrope_position_delta = (
@@ -1303,6 +1365,8 @@ class GPUModelRunner(
         self,
         scheduler_output: "SchedulerOutput",
         num_scheduled_tokens: np.ndarray,
+        pcp_virtual_num_computed: np.ndarray | None = None,
+        pcp_virtual_to_physical: np.ndarray | None = None,
     ) -> tuple[
         torch.Tensor,
         SpecDecodeMetadata | None,
@@ -1311,19 +1375,35 @@ class GPUModelRunner(
         :return: tuple[
             logits_indices, spec_decode_metadata,
         ]
+
+        Args:
+            scheduler_output: The scheduler output.
+            num_scheduled_tokens: Token counts per (virtual) request.
+            pcp_virtual_num_computed: Starting global positions per virtual
+                request. Used for position computation under PCP.
+            pcp_virtual_to_physical: Maps virtual req idx to physical req idx.
+                Used for block table / token_ids lookups under PCP.
         """
-        total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        total_num_scheduled_tokens = int(num_scheduled_tokens.sum())
         assert total_num_scheduled_tokens > 0
-        num_reqs = self.input_batch.num_reqs
-        assert num_reqs > 0
+        num_reqs = len(num_scheduled_tokens)  # May be virtual reqs under PCP
+        num_physical_reqs = self.input_batch.num_reqs
+        assert num_physical_reqs > 0
 
         # OPTIMIZATION: Start copying the block table first.
         # This way, we can overlap the copy with the following CPU operations.
-        self.input_batch.block_table.commit_block_table(num_reqs)
+        self.input_batch.block_table.commit_block_table(num_physical_reqs)
 
-        # Get request indices.
+        # Get request indices (virtual req indices under PCP).
         # E.g., [2, 5, 3] -> [0, 0, 1, 1, 1, 1, 1, 2, 2, 2]
         req_indices = np.repeat(self.arange_np[:num_reqs], num_scheduled_tokens)
+
+        # For physical request lookups (block table, token_ids, etc.) we
+        # need to translate virtual req idx -> physical req idx under PCP.
+        if pcp_virtual_to_physical is not None:
+            physical_req_indices = pcp_virtual_to_physical[req_indices]
+        else:
+            physical_req_indices = req_indices
 
         # cu_num_tokens: [2, 5, 3] -> [2, 7, 10]
         # arange: [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
@@ -1331,16 +1411,29 @@ class GPUModelRunner(
 
         # Get positions for slot_mapping, token_indices, and RoPE.
         positions_np = self.positions.np[:total_num_scheduled_tokens]
-        np.add(
-            self.input_batch.num_computed_tokens_cpu[req_indices],
-            arange,
-            out=positions_np,
-        )
+        if pcp_virtual_num_computed is not None:
+            # PCP: position = virtual_num_computed[virtual_req] + local_arange
+            np.add(
+                pcp_virtual_num_computed[req_indices],
+                arange,
+                out=positions_np,
+            )
+        else:
+            np.add(
+                self.input_batch.num_computed_tokens_cpu[req_indices],
+                arange,
+                out=positions_np,
+            )
 
         # Calculate M-RoPE positions.
         # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
         if self.uses_mrope:
-            self._calc_mrope_positions(scheduler_output)
+            self._calc_mrope_positions(
+                scheduler_output,
+                num_scheduled_tokens=num_scheduled_tokens,
+                pcp_virtual_num_computed=pcp_virtual_num_computed,
+                pcp_virtual_to_physical=pcp_virtual_to_physical,
+            )
 
         # Calculate XD-RoPE positions.
         # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
@@ -1351,8 +1444,10 @@ class GPUModelRunner(
         # E.g., [0, 1, 0, 1, 2, 3, 4, 0, 1, 2]
         # -> [0, 1, M, M + 1, M + 2, M + 3, M + 4, 2 * M, 2 * M + 1, 2 * M + 2]
         # where M is the max_model_len.
+        # Under PCP, token_ids_cpu is indexed by *physical* request id.
         token_indices = (
-            positions_np + req_indices * self.input_batch.token_ids_cpu.shape[1]
+            positions_np
+            + physical_req_indices * self.input_batch.token_ids_cpu.shape[1]
         )
         token_indices_tensor = torch.from_numpy(token_indices)
 
@@ -1379,11 +1474,21 @@ class GPUModelRunner(
         # spots in the GpuModelRunner's pre-allocated prompt_embeds tensor.
         if self.input_batch.req_prompt_embeds:
             output_idx = 0
-            for req_idx in range(num_reqs):
-                num_sched = num_scheduled_tokens[req_idx]
+            for vreq_idx in range(num_reqs):
+                num_sched = num_scheduled_tokens[vreq_idx]
+
+                # Map virtual req -> physical req under PCP.
+                if pcp_virtual_to_physical is not None:
+                    phys_req_idx = int(pcp_virtual_to_physical[vreq_idx])
+                    start_pos = int(pcp_virtual_num_computed[vreq_idx])
+                else:
+                    phys_req_idx = vreq_idx
+                    start_pos = int(
+                        self.input_batch.num_computed_tokens_cpu[phys_req_idx]
+                    )
 
                 # Skip if this request doesn't have embeddings
-                if req_idx not in self.input_batch.req_prompt_embeds:
+                if phys_req_idx not in self.input_batch.req_prompt_embeds:
                     output_idx += num_sched
                     continue
 
@@ -1392,8 +1497,7 @@ class GPUModelRunner(
                     output_idx += num_sched
                     continue
 
-                req_embeds = self.input_batch.req_prompt_embeds[req_idx]
-                start_pos = self.input_batch.num_computed_tokens_cpu[req_idx]
+                req_embeds = self.input_batch.req_prompt_embeds[phys_req_idx]
 
                 # Skip if trying to read beyond available embeddings
                 if start_pos >= req_embeds.shape[0]:
@@ -1412,7 +1516,11 @@ class GPUModelRunner(
 
                 output_idx += num_sched
 
-        self.input_batch.block_table.compute_slot_mapping(req_indices, positions_np)
+        # Under PCP, use physical_req_indices for block-table lookups (block
+        # table is indexed by physical request id).
+        self.input_batch.block_table.compute_slot_mapping(
+            physical_req_indices, positions_np
+        )
         self.input_batch.block_table.commit_slot_mapping(total_num_scheduled_tokens)
 
         # Prepare the attention metadata.
@@ -1424,21 +1532,65 @@ class GPUModelRunner(
         self.query_start_loc.copy_to_gpu()
         query_start_loc = self.query_start_loc.gpu[: num_reqs + 1]
 
-        self.seq_lens.np[:num_reqs] = (
-            self.input_batch.num_computed_tokens_cpu[:num_reqs] + num_scheduled_tokens
-        )
+        # seq_lens = num_computed + num_scheduled for each (virtual) request.
+        # Under PCP virtual requests use the per-shard num_computed.
+        if pcp_virtual_num_computed is not None:
+            self.seq_lens.np[:num_reqs] = (
+                pcp_virtual_num_computed[:num_reqs] + num_scheduled_tokens
+            )
+        else:
+            self.seq_lens.np[:num_reqs] = (
+                self.input_batch.num_computed_tokens_cpu[:num_reqs]
+                + num_scheduled_tokens
+            )
         # Fill unused with 0 for full cuda graph mode.
         self.seq_lens.np[num_reqs:].fill(0)
         self.seq_lens.copy_to_gpu()
 
-        num_tokens = [self.requests[r].num_tokens for r in self.input_batch.req_ids]
-        num_tokens_np = np.array(num_tokens, dtype=np.int32)
-
-        # Record which requests should not be sampled,
-        # so that we could clear the sampled tokens before returning
-        self.discard_request_mask.np[:num_reqs] = (
-            self.seq_lens.np[:num_reqs] < num_tokens_np
-        )
+        # discard_request_mask: with PCP virtual requests, each virtual
+        # req has partial seq_lens by design; checking per-virtual-req
+        # seq_lens vs the physical req's total tokens would falsely
+        # discard valid samples. Instead under PCP we discard only when
+        # the current chunked-prefill step has NOT yet covered the end
+        # of the physical req's prompt. Without this, partial-prefill
+        # steps would still emit a (garbage) sample at logits_indices.
+        if pcp_virtual_to_physical is not None:
+            num_tokens = [
+                self.requests[r].num_tokens for r in self.input_batch.req_ids
+            ]
+            num_tokens_np = np.array(num_tokens, dtype=np.int32)
+            # phys_sched_global = true per-physical-req tokens scheduled
+            # this step (from scheduler, identical on every rank). The
+            # earlier `local_sum * pcp_world_size` formula diverges across
+            # ranks when DualChunkSwap chunks aren't equally divisible,
+            # producing different discard decisions per rank → ranks
+            # disagree on whether to emit the sample → deadlock.
+            phys_sched_global = np.array(
+                [
+                    scheduler_output.num_scheduled_tokens[req_id]
+                    for req_id in self.input_batch.req_ids[:num_physical_reqs]
+                ],
+                dtype=np.int64,
+            )
+            num_computed = self.input_batch.num_computed_tokens_cpu[
+                :num_physical_reqs
+            ]
+            step_end_global = num_computed + phys_sched_global
+            phys_discard = step_end_global < num_tokens_np
+            # Two virtual reqs per physical → replicate the mask.
+            self.discard_request_mask.np[:num_reqs] = np.repeat(
+                phys_discard, 2
+            )
+        else:
+            num_tokens = [
+                self.requests[r].num_tokens for r in self.input_batch.req_ids
+            ]
+            num_tokens_np = np.array(num_tokens, dtype=np.int32)
+            # Record which requests should not be sampled,
+            # so that we could clear the sampled tokens before returning
+            self.discard_request_mask.np[:num_reqs] = (
+                self.seq_lens.np[:num_reqs] < num_tokens_np
+            )
         self.discard_request_mask.copy_to_gpu(num_reqs)
 
         # Copy the tensors to the GPU.
@@ -1475,6 +1627,29 @@ class GPUModelRunner(
             num_draft_tokens = None
             spec_decode_metadata = None
             num_sampled_tokens = np.ones(num_reqs, dtype=np.int32)
+            # PCP: after restore_hidden_states the sampler operates on
+            # the GLOBAL sequence, so emit one logits index per *physical*
+            # request at its global-end position. Without this we sample
+            # one token per virtual request (2 per physical) which then
+            # breaks the bookkeeping loop that iterates over physical
+            # req_ids.
+            if pcp_virtual_to_physical is not None:
+                # After restore_hidden_states the sampler reads from a
+                # GLOBAL hidden_states tensor of size sum(per_rank_sizes).
+                # One sample per physical req at its global-end position.
+                num_physical_reqs = num_reqs // 2
+                phys_global_sched = np.array(
+                    [
+                        scheduler_output.num_scheduled_tokens[req_id]
+                        for req_id in self.input_batch.req_ids[:num_physical_reqs]
+                    ],
+                    dtype=np.int64,
+                )
+                phys_logits = (np.cumsum(phys_global_sched) - 1).astype(np.int64)
+                logits_indices = torch.from_numpy(phys_logits).to(
+                    query_start_loc.device
+                )
+                num_sampled_tokens = np.ones(num_physical_reqs, dtype=np.int32)
         else:
             # Get the number of draft tokens for each request.
             # Iterate over the dictionary rather than all requests since not all
@@ -1546,6 +1721,16 @@ class GPUModelRunner(
         num_tokens_padded = num_tokens_padded or num_tokens
         num_reqs_padded = num_reqs_padded or num_reqs
         assert num_reqs_padded is not None and num_tokens_padded is not None
+
+        # update seq_lens of decode reqs under DCP.
+        if self.dcp_world_size > 1:
+            self.dcp_local_seq_lens.cpu[:num_reqs] = get_dcp_local_seq_lens(
+                self.seq_lens.cpu[:num_reqs],
+                self.dcp_world_size,
+                self.dcp_rank,
+                self.parallel_config.cp_kv_cache_interleave_size,
+            )
+            self.dcp_local_seq_lens.copy_to_gpu(num_reqs)
 
         attn_metadata: PerLayerAttnMetadata = {}
         if ubatch_slices is not None:
@@ -1631,6 +1816,74 @@ class GPUModelRunner(
             cm_base.num_logits_indices = logits_indices.size(0)
             cm_base.logits_indices_padded = self._prepare_kv_sharing_fast_prefill(
                 logits_indices
+            )
+
+        # PCP (sharded interleaved storage): each rank stores tokens at
+        # global positions where (p // interleave) % pcp_world_size ==
+        # rank. For cache write, the FA backend will all-gather this
+        # step's K/V across the PCP group; each rank then writes only the
+        # positions it owns (slot_mapping has -1 for the others).
+        #
+        # We compute slot_mapping fresh per rank over GLOBAL positions
+        # [step_start, step_end) — the local slot_mapping from
+        # _prepare_inputs only covers this rank's DualChunkSwap chunks
+        # and its slot values are local-to-this-rank, so an all-gather
+        # of those values would mix incompatible address spaces.
+        if self.pcp_manager is not None:
+            pcp_group = get_pcp_group()
+            kv_restore_idx = self.pcp_manager.get_kv_restore_idx()
+            cm_base.pcp_kv_restore_idx = kv_restore_idx
+            cm_base.pcp_replicated = self.pcp_manager.is_replicated_step
+            step_start = int(self.input_batch.num_computed_tokens_cpu[0])
+            cm_base.pcp_step_start = step_start
+            per_rank_sizes = self.pcp_manager.get_per_rank_sizes()
+            cm_base.pcp_per_rank_sizes = per_rank_sizes
+            # Under replicated case each rank has the full step Q (no
+            # DualChunkSwap distribution), so total_step_tokens = the
+            # physical req's token count, not the sum of per_rank_sizes.
+            if cm_base.pcp_replicated:
+                total_step_tokens = int(per_rank_sizes[0])
+            else:
+                total_step_tokens = int(sum(per_rank_sizes))
+
+            # Compute per-rank global slot_mapping inline (interleaved
+            # storage formula, mirrors block_table.compute_slot_mapping
+            # but operates on global positions of the whole step).
+            block_table = self.input_batch.block_table.block_tables[0]
+            block_size = block_table.block_size
+            total_cp = self.pcp_world_size * self.dcp_world_size
+            total_cp_rank = (
+                self.pcp_rank * self.dcp_world_size + self.dcp_rank
+            )
+            interleave = block_table.cp_kv_cache_interleave_size
+            positions = step_start + np.arange(
+                total_step_tokens, dtype=np.int64
+            )
+            virtual_block_size = block_size * total_cp
+            block_idx = positions // virtual_block_size
+            virtual_block_offset = positions % virtual_block_size
+            storing_rank = (
+                virtual_block_offset // interleave % total_cp
+            )
+            local_offset = (
+                virtual_block_offset
+                // (total_cp * interleave) * interleave
+                + virtual_block_offset % interleave
+            )
+            # Block numbers for physical req 0 (we only support batch=1
+            # phys req under PCP for now).
+            block_numbers = block_table.block_table.np[0, block_idx]
+            slot_np = block_numbers * block_size + local_offset
+            slot_np = np.where(
+                storing_rank == total_cp_rank, slot_np, -1
+            ).astype(np.int64)
+            cm_base.slot_mapping = torch.from_numpy(slot_np).to(
+                cm_base.slot_mapping.device
+            )
+
+            phys_block_table = cm_base.block_table_tensor[: num_reqs_padded // 2]
+            cm_base.block_table_tensor = phys_block_table.repeat_interleave(
+                2, dim=0
             )
 
         def _build_attn_group_metadata(
@@ -1876,26 +2129,86 @@ class GPUModelRunner(
         )
         return common_prefix_len if use_cascade else 0
 
-    def _calc_mrope_positions(self, scheduler_output: "SchedulerOutput"):
+    def _calc_mrope_positions(
+        self,
+        scheduler_output: "SchedulerOutput",
+        num_scheduled_tokens: np.ndarray | None = None,
+        pcp_virtual_num_computed: np.ndarray | None = None,
+        pcp_virtual_to_physical: np.ndarray | None = None,
+    ):
+        # Under PCP, iterate per-virtual-req and use the virtual chunk's
+        # num_scheduled / num_computed (which point at the rank's
+        # DualChunkSwap-assigned slice of the original sequence). The src
+        # range into req.mrope_positions is just [vcomp : vcomp + vsched]
+        # because each chunk is a contiguous sub-range in original order.
+        if pcp_virtual_to_physical is not None:
+            assert num_scheduled_tokens is not None
+            assert pcp_virtual_num_computed is not None
+            mrope_pos_ptr = 0
+            num_virtual = len(num_scheduled_tokens)
+            for vreq in range(num_virtual):
+                vsched = int(num_scheduled_tokens[vreq])
+                if vsched == 0:
+                    continue
+                phys_idx = int(pcp_virtual_to_physical[vreq])
+                req_id = self.input_batch.req_ids[phys_idx]
+                req = self.requests[req_id]
+                assert req.mrope_positions is not None
+
+                vcomp = int(pcp_virtual_num_computed[vreq])
+                num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
+                    req.prompt_token_ids, req.prompt_embeds
+                )
+
+                if vcomp + vsched > num_prompt_tokens:
+                    prompt_part_len = max(0, num_prompt_tokens - vcomp)
+                    completion_part_len = max(0, vsched - prompt_part_len)
+                else:
+                    prompt_part_len = vsched
+                    completion_part_len = 0
+
+                if prompt_part_len > 0:
+                    dst_start = mrope_pos_ptr
+                    dst_end = mrope_pos_ptr + prompt_part_len
+                    src_start = vcomp
+                    src_end = vcomp + prompt_part_len
+                    self.mrope_positions.cpu[:, dst_start:dst_end] = (
+                        req.mrope_positions[:, src_start:src_end]
+                    )
+                    mrope_pos_ptr += prompt_part_len
+
+                if completion_part_len > 0:
+                    dst_start = mrope_pos_ptr
+                    assert req.mrope_position_delta is not None
+                    MRotaryEmbedding.get_next_input_positions_tensor(
+                        out=self.mrope_positions.np,
+                        out_offset=dst_start,
+                        mrope_position_delta=req.mrope_position_delta,
+                        context_len=vcomp + prompt_part_len,
+                        num_new_tokens=completion_part_len,
+                    )
+                    mrope_pos_ptr += completion_part_len
+            return
+
         mrope_pos_ptr = 0
         for index, req_id in enumerate(self.input_batch.req_ids):
             req = self.requests[req_id]
             assert req.mrope_positions is not None
 
             num_computed_tokens = self.input_batch.num_computed_tokens_cpu[index]
-            num_scheduled_tokens = scheduler_output.num_scheduled_tokens[req_id]
+            num_scheduled_tokens_i = scheduler_output.num_scheduled_tokens[req_id]
             num_prompt_tokens = length_from_prompt_token_ids_or_embeds(
                 req.prompt_token_ids, req.prompt_embeds
             )
 
-            if num_computed_tokens + num_scheduled_tokens > num_prompt_tokens:
+            if num_computed_tokens + num_scheduled_tokens_i > num_prompt_tokens:
                 prompt_part_len = max(0, num_prompt_tokens - num_computed_tokens)
-                completion_part_len = max(0, num_scheduled_tokens - prompt_part_len)
+                completion_part_len = max(0, num_scheduled_tokens_i - prompt_part_len)
             else:
-                prompt_part_len = num_scheduled_tokens
+                prompt_part_len = num_scheduled_tokens_i
                 completion_part_len = 0
 
-            assert num_scheduled_tokens == prompt_part_len + completion_part_len
+            assert num_scheduled_tokens_i == prompt_part_len + completion_part_len
 
             if prompt_part_len > 0:
                 # prompt's mrope_positions are pre-computed
@@ -2196,11 +2509,99 @@ class GPUModelRunner(
 
         return encoder_outputs
 
+    def _gather_mm_embeddings_pcp(
+        self,
+        scheduler_output: "SchedulerOutput",
+        shift_computed_tokens: int = 0,
+    ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        """PCP path: place MM embeddings at per-rank-virtual local positions.
+
+        For each rank's chunk [vcomp, vcomp+vsched) in the original sequence
+        we find the overlap with each MM feature [mm_start, mm_end) and
+        place the matching slice of the encoder output at local positions
+        [local_offset + (overlap_start - vcomp),
+         local_offset + (overlap_end - vcomp)).
+        """
+        mgr = self.pcp_manager
+        assert mgr is not None
+        local_chunks = mgr.get_local_chunks()
+        local_total = mgr.local_num_tokens
+
+        mm_embeds = list[torch.Tensor]()
+        is_mm_embed = self.is_mm_embed.cpu
+        is_mm_embed[:local_total] = False
+
+        req_ids = self.input_batch.req_ids
+        for phys_idx, vcomp, vsched, local_offset in local_chunks:
+            req_id = req_ids[phys_idx]
+            req_state = self.requests[req_id]
+            # shift_computed_tokens contribution: vcomp is what _prepare_inputs
+            # used to compute global positions; under PCP the partition was
+            # built from num_computed_tokens_cpu, which does NOT include
+            # shift. Mirror the original by adding shift to the chunk's
+            # effective global position.
+            chunk_global_start = vcomp + shift_computed_tokens
+            chunk_global_end = chunk_global_start + vsched
+
+            for mm_feature in req_state.mm_features:
+                pos_info = mm_feature.mm_position
+                mm_start = pos_info.offset
+                mm_end = mm_start + pos_info.length
+
+                if mm_start >= chunk_global_end:
+                    # Subsequent features start past this chunk; all
+                    # remaining features are also past, but we rely on
+                    # mm_features being ordered by offset and break.
+                    break
+                if mm_end <= chunk_global_start:
+                    continue
+
+                overlap_start = max(mm_start, chunk_global_start)
+                overlap_end = min(mm_end, chunk_global_end)
+                assert overlap_start < overlap_end
+
+                start_idx = overlap_start - mm_start
+                end_idx = overlap_end - mm_start
+
+                curr_embeds_start, curr_embeds_end = (
+                    pos_info.get_embeds_indices_in_range(start_idx, end_idx)
+                )
+                if curr_embeds_start == curr_embeds_end:
+                    continue
+
+                mm_hash = mm_feature.identifier
+                encoder_output = self.encoder_cache.get(mm_hash, None)
+                assert encoder_output is not None, (
+                    f"Encoder cache miss for {mm_hash}."
+                )
+
+                if (is_embed := pos_info.is_embed) is not None:
+                    is_embed = is_embed[start_idx:end_idx]
+                    mm_embeds_item = encoder_output[
+                        curr_embeds_start:curr_embeds_end
+                    ]
+                else:
+                    mm_embeds_item = encoder_output[start_idx:end_idx]
+
+                local_start = local_offset + (overlap_start - chunk_global_start)
+                local_end = local_offset + (overlap_end - chunk_global_start)
+                is_mm_embed[local_start:local_end] = (
+                    True if is_embed is None else is_embed
+                )
+                mm_embeds.append(mm_embeds_item)
+
+        is_mm_embed_gpu = self.is_mm_embed.copy_to_gpu(local_total)
+        return mm_embeds, is_mm_embed_gpu
+
     def _gather_mm_embeddings(
         self,
         scheduler_output: "SchedulerOutput",
         shift_computed_tokens: int = 0,
     ) -> tuple[list[torch.Tensor], torch.Tensor]:
+        if self.pcp_manager is not None:
+            return self._gather_mm_embeddings_pcp(
+                scheduler_output, shift_computed_tokens
+            )
         total_num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
 
         mm_embeds = list[torch.Tensor]()
@@ -2453,7 +2854,13 @@ class GPUModelRunner(
         dict[str, Any],
         ECConnectorOutput | None,
     ]:
-        num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
+        # Under PCP, the per-rank-virtual local sum replaces the global
+        # physical total — input_ids.gpu, inputs_embeds.gpu, and is_mm_embed
+        # are all sized to local count after _prepare_inputs.
+        if self.pcp_manager is not None:
+            num_scheduled_tokens = self.pcp_manager.local_num_tokens
+        else:
+            num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         is_first_rank = get_pp_group().is_first_rank
         is_encoder_decoder = self.model_config.is_encoder_decoder
 
@@ -2463,12 +2870,17 @@ class GPUModelRunner(
 
         if self.supports_mm_inputs and is_first_rank and not is_encoder_decoder:
             # Run the multimodal encoder if any.
+            import time as _sage_t_enc
+            _sage_pp_enc_t0 = _sage_t_enc.perf_counter()
             with self.maybe_get_ec_connector_output(
                 scheduler_output,
                 encoder_cache=self.encoder_cache,
             ) as ec_connector_output:
                 self._execute_mm_encoder(scheduler_output)
                 mm_embeds, is_mm_embed = self._gather_mm_embeddings(scheduler_output)
+            self._sage_last_mm_encoder_ms = (
+                _sage_t_enc.perf_counter() - _sage_pp_enc_t0
+            ) * 1000
 
             # NOTE(woosuk): To unify token ids and soft tokens (vision
             # embeddings), we always use embeddings (rather than token ids)
@@ -2923,6 +3335,13 @@ class GPUModelRunner(
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: IntermediateTensors | None = None,
     ) -> ModelRunnerOutput | IntermediateTensors | None:
+        import time as _sage_t
+        _sage_em_t0 = _sage_t.perf_counter()
+        _sage_em_total_tokens = sum(
+            scheduler_output.num_scheduled_tokens.values()
+        )
+        _sage_em_n_reqs = len(scheduler_output.num_scheduled_tokens)
+        _sage_em_n_new = len(scheduler_output.scheduled_new_reqs)
         if self.execute_model_state is not None:
             raise RuntimeError(
                 "State error: sample_tokens() must be called "
@@ -2950,12 +3369,34 @@ class GPUModelRunner(
                 self._update_states(scheduler_output)
 
                 if has_ec_transfer() and get_ec_transfer().is_producer:
+                    _sage_em_ec_t0 = _sage_t.perf_counter()
                     with self.maybe_get_ec_connector_output(
                         scheduler_output,
                         encoder_cache=self.encoder_cache,
                     ) as ec_connector_output:
                         self._execute_mm_encoder(scheduler_output)
-                        return make_empty_encoder_model_runner_output(scheduler_output)
+                    _sage_em_ec_elapsed = (
+                        _sage_t.perf_counter() - _sage_em_ec_t0
+                    ) * 1000
+                    _sage_em_total_elapsed = (
+                        _sage_t.perf_counter() - _sage_em_t0
+                    ) * 1000
+                    try:
+                        import os as _os_dbg_ec
+                        if _os_dbg_ec.environ.get(
+                            "SAGE_EM_BREAKDOWN", "0"
+                        ) == "1":
+                            logger.warning(
+                                f"[SAGE_EM_BREAKDOWN] total="
+                                f"{_sage_em_total_elapsed:.1f}ms enc_only="
+                                f"{_sage_em_ec_elapsed:.1f}ms "
+                                f"path=encoder_early_return "
+                                f"tokens={_sage_em_total_tokens} "
+                                f"n_reqs={_sage_em_n_reqs}"
+                            )
+                    except Exception:
+                        pass
+                    return make_empty_encoder_model_runner_output(scheduler_output)
 
                 if not num_scheduled_tokens:
                     if (
@@ -2990,13 +3431,52 @@ class GPUModelRunner(
                 max_num_scheduled_tokens = int(num_scheduled_tokens_np.max())
                 num_tokens_unpadded = scheduler_output.total_num_scheduled_tokens
 
+                # PCP: partition each physical request into 2 virtual
+                # requests (head + tail) via DualChunkSwap. After this
+                # call num_scheduled_tokens_np represents per-virtual-req
+                # counts on this rank.
+                # PCP must stay active across prefill AND decode under
+                # sharded storage: each rank only holds 1/P of the K/V
+                # cache, so the standard FA path can't compute correct
+                # attention even for a single-token decode. The sharded
+                # FA path (_forward_pcp_sharded) gathers K/V across the
+                # PCP group and handles partial-chunk cases (some ranks
+                # may have 0 Q tokens on a decode step — they still
+                # participate in the all-gather collective).
+                pcp_virtual_num_computed = None
+                pcp_virtual_to_physical = None
+                if self.pcp_manager is not None:
+                    (
+                        num_scheduled_tokens_np,
+                        pcp_virtual_num_computed,
+                        pcp_virtual_to_physical,
+                    ) = self.pcp_manager.partition(
+                        num_scheduled_tokens_np,
+                        self.input_batch.num_computed_tokens_cpu[:num_reqs],
+                    )
+                    num_reqs = len(num_scheduled_tokens_np)  # 2x physical
+                    num_tokens_unpadded = int(num_scheduled_tokens_np.sum())
+                    max_num_scheduled_tokens = int(
+                        num_scheduled_tokens_np.max()
+                    )
+
+                _sage_pi_t0 = _sage_t.perf_counter()
                 (
                     logits_indices,
                     spec_decode_metadata,
                 ) = self._prepare_inputs(
                     scheduler_output,
                     num_scheduled_tokens_np,
+                    pcp_virtual_num_computed=pcp_virtual_num_computed,
+                    pcp_virtual_to_physical=pcp_virtual_to_physical,
                 )
+                _sage_pi_elapsed = (_sage_t.perf_counter() - _sage_pi_t0) * 1000
+                if _sage_pi_elapsed > 100:
+                    logger.info(
+                        f"[SAGE_TIMING] _prepare_inputs elapsed={_sage_pi_elapsed:.1f}ms "
+                        f"total_tokens={_sage_em_total_tokens} n_reqs={_sage_em_n_reqs} "
+                        f"n_new={_sage_em_n_new} em_setup_before_prep={(_sage_pi_t0-_sage_em_t0)*1000:.1f}ms"
+                    )
 
                 cascade_attn_prefix_lens = None
                 # Disable cascade attention when using microbatching (DBO)
@@ -3008,6 +3488,7 @@ class GPUModelRunner(
                         scheduler_output.num_common_prefix_blocks,
                     )
 
+                _sage_em_det_t0 = _sage_t.perf_counter()
                 (
                     cudagraph_mode,
                     batch_desc,
@@ -3022,6 +3503,9 @@ class GPUModelRunner(
                     use_cascade_attn=cascade_attn_prefix_lens is not None,
                     num_encoder_reqs=len(scheduler_output.scheduled_encoder_inputs),
                 )
+                _sage_em_det_elapsed = (
+                    _sage_t.perf_counter() - _sage_em_det_t0
+                ) * 1000
 
                 logger.debug(
                     "Running batch with cudagraph_mode: %s, batch_descriptor: %s, "
@@ -3048,6 +3532,7 @@ class GPUModelRunner(
                 use_spec_decode = len(scheduler_output.scheduled_spec_decode_tokens) > 0
                 ubatch_slices_attn = ubatch_slices_padded if pad_attn else ubatch_slices
 
+                _sage_em_attn_t0 = _sage_t.perf_counter()
                 (attn_metadata, spec_decode_common_attn_metadata) = (
                     self._build_attention_metadata(
                         num_tokens=num_tokens_unpadded,
@@ -3062,7 +3547,11 @@ class GPUModelRunner(
                         cascade_attn_prefix_lens=cascade_attn_prefix_lens,
                     )
                 )
+                _sage_em_attn_elapsed = (
+                    _sage_t.perf_counter() - _sage_em_attn_t0
+                ) * 1000
 
+            _sage_em_prep_t0 = _sage_t.perf_counter()
             (
                 input_ids,
                 inputs_embeds,
@@ -3073,6 +3562,9 @@ class GPUModelRunner(
             ) = self._preprocess(
                 scheduler_output, num_tokens_padded, intermediate_tensors
             )
+            _sage_em_prep_elapsed = (
+                _sage_t.perf_counter() - _sage_em_prep_t0
+            ) * 1000
 
         # Set cudagraph mode to none if calc_kv_scales is true.
         # KV scales calculation involves dynamic operations that are incompatible
@@ -3084,6 +3576,7 @@ class GPUModelRunner(
 
         # Run the model.
         # Use persistent buffers for CUDA graphs.
+        _sage_em_ctx_t0 = _sage_t.perf_counter()
         with (
             set_forward_context(
                 attn_metadata,
@@ -3097,6 +3590,9 @@ class GPUModelRunner(
             record_function_or_nullcontext("gpu_model_runner: forward"),
             self.maybe_get_kv_connector_output(scheduler_output) as kv_connector_output,
         ):
+            _sage_em_ctx_elapsed = (
+                _sage_t.perf_counter() - _sage_em_ctx_t0
+            ) * 1000
             # start_load_kv already ran inside maybe_get_kv_connector_output before yield.
             # Inject M recompute tokens before the decode token for each fused request.
             # Only safe when not using CUDA graphs (batch size change invalidates graphs).
@@ -3121,6 +3617,7 @@ class GPUModelRunner(
                     else:
                         input_ids, positions, logits_indices = result
 
+            _sage_em_fwd_t0 = _sage_t.perf_counter()
             model_output = self._model_forward(
                 input_ids=input_ids,
                 positions=positions,
@@ -3128,6 +3625,9 @@ class GPUModelRunner(
                 inputs_embeds=inputs_embeds,
                 **model_kwargs,
             )
+            _sage_em_fwd_elapsed = (
+                _sage_t.perf_counter() - _sage_em_fwd_t0
+            ) * 1000
 
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
@@ -3137,6 +3637,17 @@ class GPUModelRunner(
                 # Common case.
                 hidden_states = model_output
                 aux_hidden_states = None
+
+            # PCP: gather hidden states across PCP ranks and reorder to
+            # global position order for sampling. After this call each
+            # rank has the full sequence's hidden states.
+            if self.pcp_manager is not None and not isinstance(
+                hidden_states, IntermediateTensors
+            ):
+                hidden_states = self.pcp_manager.restore_hidden_states(
+                    hidden_states
+                )
+                # TODO(pcp+aux): aux_hidden_states gather is not handled yet.
 
             if not self.broadcast_pp_output:
                 # Common case.
@@ -3157,6 +3668,18 @@ class GPUModelRunner(
 
                 sample_hidden_states = hidden_states[logits_indices]
                 logits = self.model.compute_logits(sample_hidden_states)
+                import os as _sage_os
+                if (
+                    _sage_os.environ.get("SAGE_LOGIT_DBG", "0") == "1"
+                    and logits is not None
+                    and logits.numel() > 0
+                ):
+                    _lv, _li = logits[-1].float().topk(5)
+                    logger.warning(
+                        "[SAGE_LOGIT_VERIFY] top5_ids=%s top5_vals=%s",
+                        _li.tolist(),
+                        [round(float(v), 3) for v in _lv.tolist()],
+                    )
             else:
                 # Rare case.
                 assert not self.is_pooling_model
@@ -3199,6 +3722,85 @@ class GPUModelRunner(
             cudagraph_stats,
         )
         self.kv_connector_output = kv_connector_output
+        _sage_em_total_elapsed = (_sage_t.perf_counter() - _sage_em_t0) * 1000
+        # Always log: per-step breakdown for finding the ~1.5s/step overhead
+        # in PCP. Buckets: preprocess (_update_states + scheduler dispatch +
+        # _prepare_inputs), forward (_model_forward = the per-layer compute),
+        # postprocess (sample/logits/state-save). The forward bucket includes
+        # the LMCache start_load_kv hook (called inside maybe_get_kv_connector_output).
+        try:
+            import os as _os_dbg
+            if _os_dbg.environ.get("SAGE_EM_BREAKDOWN", "0") == "1":
+                # Sub-buckets of the "pre" phase:
+                #  preprep: execute_model entry -> just before _prepare_inputs
+                #           (= _update_states + scheduler dispatch + MM encoder)
+                #  prep:    _prepare_inputs itself
+                #  setup:   after _prepare_inputs -> before with-block enter
+                #           (cascade prefix + batch determine + cudagraph dispatch)
+                #  ctx_in:  entering the with-block, which includes LMCache's
+                #           start_load_kv hook (run inside maybe_get_kv_connector_output's yield)
+                #  inject:  between with-block enter and the _model_forward call
+                #           (inject_fused_recompute_tokens for SAGE)
+                #  fwd:     _model_forward (the actual model compute)
+                #  post:    sample / logits / state-save
+                _em_preprep_ms = (_sage_pi_t0 - _sage_em_t0) * 1000
+                _em_prep_ms = _sage_pi_elapsed
+                # 'setup' decomposed: determine, attn_meta, preprocess, other
+                _em_det_ms = (
+                    _sage_em_det_elapsed
+                    if "_sage_em_det_elapsed" in dir() else 0.0
+                )
+                _em_attn_ms = (
+                    _sage_em_attn_elapsed
+                    if "_sage_em_attn_elapsed" in dir() else 0.0
+                )
+                _em_prep2_ms = (
+                    _sage_em_prep_elapsed
+                    if "_sage_em_prep_elapsed" in dir() else 0.0
+                )
+                _em_setup_total_ms = (
+                    _sage_em_ctx_t0 - (_sage_pi_t0 + _sage_pi_elapsed / 1000.0)
+                ) * 1000
+                _em_setup_other_ms = (
+                    _em_setup_total_ms - _em_det_ms - _em_attn_ms - _em_prep2_ms
+                )
+                _em_ctx_in_ms = _sage_em_ctx_elapsed
+                _em_inject_ms = (
+                    _sage_em_fwd_t0
+                    - (_sage_em_ctx_t0 + _sage_em_ctx_elapsed / 1000.0)
+                ) * 1000
+                _em_fwd_ms = _sage_em_fwd_elapsed
+                _em_post_ms = (
+                    _sage_em_total_elapsed
+                    - _em_preprep_ms - _em_prep_ms - _em_setup_total_ms
+                    - _em_ctx_in_ms - _em_inject_ms - _em_fwd_ms
+                )
+                # Split prep2 into encoder (inside _preprocess) vs non-encoder.
+                # self._sage_last_mm_encoder_ms is set by _preprocess if it
+                # ran the ViT inline.
+                _em_inline_enc_ms = getattr(
+                    self, "_sage_last_mm_encoder_ms", 0.0
+                )
+                # Reset so the next step doesn't reuse a stale value if the
+                # ViT didn't run in that step.
+                self._sage_last_mm_encoder_ms = 0.0
+                _em_prep2_minus_enc_ms = _em_prep2_ms - _em_inline_enc_ms
+                logger.warning(
+                    f"[SAGE_EM_BREAKDOWN] total={_sage_em_total_elapsed:.1f}ms "
+                    f"preprep={_em_preprep_ms:.1f}ms prep={_em_prep_ms:.1f}ms "
+                    f"det={_em_det_ms:.1f}ms attn={_em_attn_ms:.1f}ms "
+                    f"prep2={_em_prep2_ms:.1f}ms (inline_enc="
+                    f"{_em_inline_enc_ms:.1f}ms, non_enc="
+                    f"{_em_prep2_minus_enc_ms:.1f}ms) "
+                    f"setup_other={_em_setup_other_ms:.1f}ms "
+                    f"ctx_in={_em_ctx_in_ms:.1f}ms "
+                    f"inject={_em_inject_ms:.1f}ms fwd={_em_fwd_ms:.1f}ms "
+                    f"post={_em_post_ms:.1f}ms "
+                    f"tokens={_sage_em_total_tokens} n_reqs={_sage_em_n_reqs} "
+                    f"n_new={_sage_em_n_new}"
+                )
+        except (NameError, AttributeError):
+            pass
         return None
 
     @torch.inference_mode

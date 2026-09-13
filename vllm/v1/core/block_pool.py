@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 from collections.abc import Iterable, Sequence
+import os
 from typing import Any
 
 from vllm.distributed.kv_events import (
@@ -178,6 +179,10 @@ class BlockPool:
         self.kv_event_queue: list[KVCacheEvent] = []
 
         self.metrics_collector = metrics_collector
+        self.sage_pressure = None
+        if path := os.environ.get("SAGE_KV_PRESSURE_LOG"):
+            from vllm.v1.core.sage_kv_pressure import KVPressureDiagnostics
+            self.sage_pressure = KVPressureDiagnostics(path)
 
     def get_cached_block(
         self, block_hash: BlockHash, kv_cache_group_ids: list[int]
@@ -266,6 +271,9 @@ class BlockPool:
             if new_hashes is not None:
                 new_hashes.append(maybe_convert_block_hash(block_hash))
 
+        if self.sage_pressure:
+            self.sage_pressure.stored([block.block_hash for block in new_full_blocks])
+
         if self.enable_kv_cache_events:
             if num_cached_blocks == 0:
                 parent_block_hash: ExternalBlockHash | None = None
@@ -310,7 +318,7 @@ class BlockPool:
         # In order to only iterate the list once, we duplicated code a bit
         if self.enable_caching:
             for block in ret:
-                self._maybe_evict_cached_block(block)
+                self._maybe_evict_cached_block(block, cause="reclaim")
                 assert block.ref_cnt == 0
                 block.ref_cnt += 1
                 if self.metrics_collector:
@@ -323,7 +331,7 @@ class BlockPool:
                     self.metrics_collector.on_block_allocated(block)
         return ret
 
-    def _maybe_evict_cached_block(self, block: KVCacheBlock) -> bool:
+    def _maybe_evict_cached_block(self, block: KVCacheBlock, cause="invalidate") -> bool:
         """
         If a block is cached in `cached_block_hash_to_block`, we reset its hash
         metadata and evict it from the cache.
@@ -348,6 +356,9 @@ class BlockPool:
             # eviction is not needed
             return False
 
+        if self.sage_pressure:
+            self.sage_pressure.removed(block_hash,
+                self.cached_block_hash_to_block.get_one_block(block_hash) is None, cause)
         block.reset_hash()
 
         if self.enable_kv_cache_events:
@@ -445,6 +456,8 @@ class BlockPool:
             self.metrics_collector.reset()
 
         logger.info("Successfully reset prefix cache")
+        if self.sage_pressure:
+            self.sage_pressure.reset()
 
         if self.enable_kv_cache_events:
             self.kv_event_queue.append(AllBlocksCleared())

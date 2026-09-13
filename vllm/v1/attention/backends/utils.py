@@ -95,6 +95,31 @@ class CommonAttentionMetadata:
     dcp_local_seq_lens_cpu: torch.Tensor | None = None
     """Sequence lengths of the local rank in decode context parallelism world"""
 
+    pcp_kv_restore_idx: torch.Tensor | None = None
+    """Indices for restoring KV order after all-gather in prefill
+    context parallelism (PCP). When PCP is active, each rank holds a
+    DualChunkSwap-partitioned subset of the sequence; this tensor
+    reorders the all-gathered K/V back to global position order."""
+
+    pcp_step_start: int = 0
+    """Global position of the first token in this prefill step (= number
+    of tokens already prefilled in prior chunked-prefill steps for the
+    physical request). Used by _forward_with_pcp to know how many prior
+    K/V positions to read from the local cache and concatenate with the
+    current step's gathered K/V. Only meaningful for batch=1 PCP today."""
+
+    pcp_per_rank_sizes: list[int] | None = None
+    """Per-rank local token counts for this step. Used to drive
+    variable-size collectives (all_gatherv) for K/V when DualChunkSwap
+    chunks are unevenly distributed."""
+
+    pcp_replicated: bool = False
+    """True when this step's Q is replicated across PCP ranks (tiny
+    steps like single-token decode that can't be distributed via
+    DualChunkSwap). When True the FA path uses a single varlen request
+    per phys req and the cache-write path skips the all-gather (each
+    rank already has the full step's K/V locally)."""
+
     # WARNING: Deprecated fields. Will be removed in a future release (v0.14.0)
     _seq_lens_cpu: torch.Tensor | None = None
     _num_computed_tokens_cpu: torch.Tensor | None = None
@@ -157,6 +182,10 @@ class CommonAttentionMetadata:
             encoder_seq_lens_cpu=maybe_slice_reqs(self.encoder_seq_lens_cpu),
             dcp_local_seq_lens=maybe_slice_reqs(self.dcp_local_seq_lens),
             dcp_local_seq_lens_cpu=maybe_slice_reqs(self.dcp_local_seq_lens_cpu),
+            pcp_kv_restore_idx=self.pcp_kv_restore_idx,
+            pcp_step_start=self.pcp_step_start,
+            pcp_per_rank_sizes=self.pcp_per_rank_sizes,
+            pcp_replicated=self.pcp_replicated,
         )
 
 

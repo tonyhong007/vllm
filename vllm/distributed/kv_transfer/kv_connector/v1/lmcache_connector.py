@@ -128,6 +128,14 @@ class LMCacheConnectorV1(KVConnectorBase_V1):
         """
         self._lmcache_engine.start_load_kv(forward_context, **kwargs)
 
+    @property
+    def sage_layerwise_idle(self) -> bool:
+        # SAGE idle-hook skip: True when this step has no layerwise loading in
+        # flight, so per-layer wait/save hooks are no-ops and the attention
+        # wrapper may bypass them (SAGE_SKIP_IDLE_HOOKS=1). Set per step by the
+        # LMCache adapter's start_load_kv.
+        return getattr(self._lmcache_engine, "sage_layerwise_idle", False)
+
     def wait_for_layer_load(self, layer_name: str) -> None:
         """
         Block until the KV for a specific layer is loaded into vLLM's

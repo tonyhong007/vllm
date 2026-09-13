@@ -140,6 +140,10 @@ class BlockTable:
         # block_size.
         total_cp_world_size = self.pcp_world_size * self.dcp_world_size
         total_cp_rank = self.pcp_rank * self.dcp_world_size + self.dcp_rank
+        # PCP and DCP both use the interleaved 1/N storage layout: token at
+        # global position p is stored on rank (p // interleave_size) %
+        # total_cp_world_size. compute_slot_mapping emits -1 for tokens
+        # not owned by this rank, and reshape_and_cache_flash skips them.
         if total_cp_world_size > 1:
             # Note(hc): The DCP implement store kvcache with an interleave
             # style, the kvcache for the token whose token_idx is i is
@@ -287,6 +291,9 @@ class MultiGroupBlockTable:
 
         total_cp_world_size = dcp_world_size * pcp_world_size
 
+        # PCP and DCP both shard storage 1/N — each rank stores only its
+        # interleaved subset of tokens. max_num_blocks_per_req is divided
+        # by total_cp_world_size accordingly.
         self.block_tables = [
             BlockTable(
                 block_size,

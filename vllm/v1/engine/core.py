@@ -53,6 +53,7 @@ from vllm.v1.engine import (
     UtilityOutput,
     UtilityResult,
 )
+from vllm.v1.engine.sage_lifecycle import SageLifecycleMixin
 from vllm.v1.engine.utils import (
     EngineHandshakeMetadata,
     EngineZmqAddresses,
@@ -75,7 +76,7 @@ HANDSHAKE_TIMEOUT_MINS = 5
 _R = TypeVar("_R")  # Return type for collective_rpc
 
 
-class EngineCore:
+class EngineCore(SageLifecycleMixin):
     """Inner loop of vLLM's Engine."""
 
     def __init__(
@@ -419,6 +420,10 @@ class EngineCore:
         self.concurrent_parent_template: dict[str, Request] = {}
         self.concurrent_parent_sampling_params: dict[str, Any] = {}
         self.concurrent_total_chunks: dict[str, int] = {}
+        # (parent_id, arrival batch id) -> children waiting for atomic
+        # scheduler admission. Used by streaming SAGE only when explicitly
+        # requested on the child metadata.
+        self._sage_ingest_batches: dict[tuple[str, int], list[Request]] = {}
         # parent_id -> total prompt tokens across all chunks (supplied by
         # client). Used by the parent-aware chunk admission gate to reserve
         # the parent's full block budget on first-chunk admission, so
@@ -441,6 +446,23 @@ class EngineCore:
         self._concurrent_consumed_parent_ids: set[str] = set()
         # parent_id -> {chunk_req_id: [[t,h,w], ...]} for remote chunks
         self._sage_remote_image_grid_thw: dict[str, dict[str, list]] = {}
+
+        # SAGE engine-side smart partitioning (per-submission directive). A
+        # concurrent submission with partition_strategy set is buffered here as
+        # a "segment"; once all of a parent's submissions arrive, the step loop
+        # scores each segment's layer-0 attention, splits it into sub-chunks,
+        # and feeds them through the normal concurrent chunk path.
+        #   parent_id -> {segment_index: {tokens, mm_features, num_partitions,
+        #                                 query_token_count}}
+        self._sage_partition_segments: dict[str, dict[int, dict]] = {}
+        # parent_id -> total number of client submissions (segments).
+        self._sage_partition_expected_segments: dict[str, int] = {}
+        # parent_id -> a template request (sampling params, eos, etc.).
+        self._sage_partition_template: dict[str, Request] = {}
+        # parent_ids already synthesized (so we don't re-synthesize).
+        self._sage_partition_done: set[str] = set()
+        # Monotonic counter for synthesized sub-chunk ids.
+        self._sage_partition_chunk_seq: int = 0
 
         # Mark the startup heap as static so that it's ignored by GC.
         # Reduces pause times of oldest generation collections.
@@ -566,6 +588,18 @@ class EngineCore:
                     "concurrent requests must provide request_id "
                     "(propagated as parent_request_id)."
                 )
+
+            # Engine-side smart partitioning: a concurrent submission with
+            # partition_strategy set is a "segment" that the engine further-
+            # splits into num_partitions sub-chunks. Buffer it here; the step
+            # loop (_maybe_synthesize_partitions) scores the segment's layer-0
+            # attention and synthesizes the sub-chunks once all of the parent's
+            # segments have arrived. Scoring needs collective_rpc to the
+            # workers, which is only safe from the step loop — not add_request.
+            if request.partition_strategy is not None:
+                self._sage_buffer_partition_segment(request)
+                return
+
             if request.chunk_id is None:
                 raise ValueError("concurrent requests must provide chunk_id.")
             if request.position is None:
@@ -584,6 +618,22 @@ class EngineCore:
                 )
 
             parent_id = request.parent_request_id
+            # The optional footprint travels as primitive SamplingParams
+            # extra_args. Validate before adding any child/group ownership.
+            from vllm.v1.engine.sage_completion_budget import completion_budget
+            block_size = self.vllm_config.cache_config.block_size
+            pcp_size = self.vllm_config.parallel_config.prefill_context_parallel_size
+            budget = completion_budget(request, block_size, pcp_size)
+            prior_template = self.concurrent_parent_template.get(parent_id)
+            if prior_template is not None:
+                prior_budget = completion_budget(prior_template, block_size, pcp_size)
+                if budget != prior_budget:
+                    raise ValueError("Inconsistent SAGE completion footprint across siblings")
+            if budget is not None:
+                if sum(budget[0]) + budget[1] > self.vllm_config.model_config.max_model_len:
+                    raise ValueError("SAGE parent plus output exceeds model context limit")
+                if budget[3] > self.scheduler.kv_cache_manager.block_pool.num_gpu_blocks - 1:
+                    raise ValueError("SAGE completion footprint exceeds the entire KV pool")
             # Detect reuse of a parent_id whose parent has already been
             # assembled/launched. Without this check, subsequent chunks
             # under the same parent_id are silently accepted but the new
@@ -620,7 +670,37 @@ class EngineCore:
                     f"parent_request_id={parent_id}."
                 )
             chunk_positions[request.position] = request.chunk_id
+            # SAGE chunk-set GANG scheduling (SAGE_CHUNK_GANG_SCHED=1;
+            # requires --scheduling-policy priority): every chunk of a parent
+            # shares one monotonically-increasing priority key issued when the
+            # parent is first seen, so the waiting queue serves chunk SETS
+            # contiguously in parent-arrival order. Under plain FCFS the
+            # batch's chunks interleave and every parent's LAST chunk (which
+            # gates its blend and first token) lands at the back of the global
+            # queue — that forfeits the latency benefit of cheaper chunk
+            # prefill. The assembled parent inherits the key via the template
+            # (priority=template_request.priority), so its blend runs right
+            # after its own chunks. Later parents get larger keys and can
+            # never preempt earlier parents' decodes.
+            if os.environ.get("SAGE_CHUNK_GANG_SCHED", "0") == "1":
+                if not hasattr(self, "_sage_gang_seq"):
+                    self._sage_gang_seq = {}
+                    self._sage_gang_next = 0
+                seq = self._sage_gang_seq.get(parent_id)
+                if seq is None:
+                    self._sage_gang_next += 1
+                    seq = self._sage_gang_next
+                    self._sage_gang_seq[parent_id] = seq
+                request.priority = seq
             self.concurrent_parent_template.setdefault(parent_id, deepcopy(request))
+            # A streaming parent may stay open while many arrival windows are
+            # ingested. Its final child carries the complete accumulated
+            # repair mask, so refresh late-bound parent metadata instead of
+            # freezing the first window's incomplete values in the template.
+            if request.sage_repair_ranges is not None:
+                self.concurrent_parent_template[parent_id].sage_repair_ranges = (
+                    list(request.sage_repair_ranges)
+                )
             if request.sampling_params is not None:
                 self.concurrent_parent_sampling_params[parent_id] = deepcopy(
                     request.sampling_params
@@ -772,49 +852,38 @@ class EngineCore:
                         e,
                     )
 
-            if self._sage_chunk_fits(request):
-                self.scheduler.add_request(request)
-                logger.info(
-                    "[SAGE_CONCURRENT] Added chunk request %s "
-                    "(chunk_id=%s, position=%s, total_chunks=%s) "
-                    "for parent %s on rank=%d",
-                    request.request_id,
-                    request.chunk_id,
-                    request.position,
-                    request.total_chunks,
-                    parent_id,
-                    self._sage_instance_rank,
-                )
+            batch_size = int(getattr(request, "sage_batch_size", 0) or 0)
+            batch_id = getattr(request, "sage_batch_id", None)
+            if batch_size > 1:
+                if batch_id is None:
+                    raise ValueError(
+                        "sage_batch_id is required when sage_batch_size > 1"
+                    )
+                batch_key = (parent_id, int(batch_id))
+                batch = self._sage_ingest_batches.setdefault(batch_key, [])
+                batch.append(request)
+                if len(batch) > batch_size:
+                    raise ValueError(
+                        f"SAGE ingest batch {batch_key} received more than "
+                        f"{batch_size} children"
+                    )
+                if len(batch) == batch_size:
+                    self._sage_ingest_batches.pop(batch_key)
+                    for child in sorted(batch, key=lambda item: item.position):
+                        self._admit_or_defer_sage_chunk(child)
+                    logger.info(
+                        "[SAGE_STREAM_BATCH] admitted parent=%s batch=%s "
+                        "children=%d in one scheduler gate",
+                        parent_id, batch_id, batch_size,
+                    )
+                else:
+                    logger.info(
+                        "[SAGE_STREAM_BATCH] buffered parent=%s batch=%s "
+                        "children=%d/%d",
+                        parent_id, batch_id, len(batch), batch_size,
+                    )
             else:
-                # DEBUG MODE: the controller is supposed to reserve KV bytes
-                # via BackendMemoryTracker before submitting, so this branch
-                # should be unreachable. Fail loud instead of silently
-                # queueing, so the controller bug is caught immediately.
-                # Original queueing logic preserved below for reference.
-                # self._sage_pending_chunks.append(request)
-                # logger.info(
-                #     "[SAGE_BACKPRESSURE] Queued chunk %s "
-                #     "(parent=%s, pos=%s); pending_chunks=%d "
-                #     "(KV too tight to admit immediately)",
-                #     request.request_id, parent_id, request.position,
-                #     len(self._sage_pending_chunks),
-                # )
-                kvm = self.scheduler.kv_cache_manager
-                free = kvm.block_pool.get_num_free_blocks()
-                pending = self._sage_pending_waiting_demand(kvm)
-                promised = sum(self._sage_parent_promised_blocks.values())
-                ptt = self._sage_parent_total_tokens.get(parent_id)
-                raise RuntimeError(
-                    f"[SAGE_DEBUG] Chunk admission rejected — controller "
-                    f"over-admitted. parent={parent_id} "
-                    f"chunk={request.request_id} pos={request.position}/"
-                    f"{request.total_chunks} parent_total_tokens={ptt} "
-                    f"free_blocks={free} waiting_demand={pending} "
-                    f"promised_other_parents={promised}. "
-                    "If controller-side reservation is correct this "
-                    "should never trigger; check BackendMemoryTracker "
-                    "and the qwen32b_8008 backend KV profile."
-                )
+                self._admit_or_defer_sage_chunk(request)
             return
 
         raise ValueError(
@@ -828,6 +897,8 @@ class EngineCore:
         # TODO: The scheduler doesn't really need to know the
         # specific finish reason, TBD whether we propagate that
         # (i.e. client-aborted vs stop criteria met).
+        if self.enable_sage and not self.sage_parallel_prefill:
+            request_ids = self._sage_abort_groups(request_ids, RequestStatus.FINISHED_ABORTED)
         self.scheduler.finish_requests(request_ids, RequestStatus.FINISHED_ABORTED)
 
     @contextmanager
@@ -862,14 +933,34 @@ class EngineCore:
         Returns tuple of outputs and a flag indicating whether the model
         was executed.
         """
+        # SAGE_STEP_BD: per-step timing instrumentation. Enable with
+        # SAGE_STEP_BD=1 to get a breakdown of where each engine.step()
+        # spends its wall-clock. Lost during the Phase 1/2/3 revert and
+        # re-added to diagnose the post-prefill engine-side gap. Buckets:
+        #   drains  - SAGE chunk/parent drain queues + deadlock check
+        #   sched   - scheduler.schedule()
+        #   dispatch- model_executor.execute_model() submit
+        #   exec_wait - future.result() (worker compute + IPC)
+        #   sample  - sample_tokens RPC if execute_model returned None
+        #   post    - update_from_output + SAGE post-processing
+        import os as _sst_os
+        import time as _sst_t
+        _sst_bd = _sst_os.environ.get("SAGE_STEP_BD", "0") == "1"
+        _sst_t0 = _sst_t.perf_counter() if _sst_bd else 0.0
 
         if self._sage_pending_chunks:
             self._drain_sage_pending_chunks()
         if self._sage_pending_parents:
             self._drain_sage_pending_parents()
-            
+
+        # Blend gang-schedule guard: ON while any parent is mid-blend (no first
+        # token yet). State-based + self-terminating -- no fixed step count.
+        self._sage_update_blend_guard()
+
         if self.enable_sage:
             self._sage_check_deadlock()
+
+        _sst_t_drains = _sst_t.perf_counter() if _sst_bd else 0.0
 
         # Check for any requests remaining in the scheduler - unfinished,
         # or finished and not yet removed from the batch.
@@ -906,16 +997,20 @@ class EngineCore:
 
         # Stash per-chunk RoPE tasks on the connector impl BEFORE schedule()
         scheduler_output = self.scheduler.schedule()
+        _sst_t_sched = _sst_t.perf_counter() if _sst_bd else 0.0
         # Worker GPU: populate pending sends so the save_kv_layer callback
         # sends per-layer KV to home via SageKVTransferEngine during forward.
         if self._sage_per_layer_transfer:
             self._populate_pending_sends(scheduler_output)
         future = self.model_executor.execute_model(scheduler_output, non_block=True)
+        _sst_t_dispatch = _sst_t.perf_counter() if _sst_bd else 0.0
         grammar_output = self.scheduler.get_grammar_bitmask(scheduler_output)
         with self.log_error_detail(scheduler_output):
             model_output = future.result()
+            _sst_t_exec_done = _sst_t.perf_counter() if _sst_bd else 0.0
             if model_output is None:
                 model_output = self.model_executor.sample_tokens(grammar_output)
+        _sst_t_sample_done = _sst_t.perf_counter() if _sst_bd else 0.0
 
         # Before processing the model output, process any aborts that happened
         # during the model execution.
@@ -925,8 +1020,35 @@ class EngineCore:
         )
 
         # Handle concurrent prefill chunk completions (now KV info is already captured)
+        sage_finished_chunks = None
         if self.enable_sage:
-            self._process_chunk_completions(scheduler_output)
+            sage_finished_chunks = self._process_chunk_completions(
+                scheduler_output
+            )
+
+        if sage_finished_chunks:
+            eco = engine_core_outputs.get(0)
+            if eco is None:
+                eco = EngineCoreOutputs()
+                engine_core_outputs[0] = eco
+            eco.sage_finished_chunks = sage_finished_chunks
+
+        if _sst_bd:
+            _sst_t_post = _sst_t.perf_counter()
+            _total_ms = (_sst_t_post - _sst_t0) * 1000
+            _drains_ms = (_sst_t_drains - _sst_t0) * 1000
+            _sched_ms = (_sst_t_sched - _sst_t_drains) * 1000
+            _dispatch_ms = (_sst_t_dispatch - _sst_t_sched) * 1000
+            _exec_wait_ms = (_sst_t_exec_done - _sst_t_dispatch) * 1000
+            _sample_ms = (_sst_t_sample_done - _sst_t_exec_done) * 1000
+            _post_ms = (_sst_t_post - _sst_t_sample_done) * 1000
+            _toks = scheduler_output.total_num_scheduled_tokens if scheduler_output else 0
+            logger.warning(
+                "[SAGE_STEP_BD] total=%.1fms drains=%.1fms sched=%.1fms "
+                "dispatch=%.1fms exec_wait=%.1fms sample=%.1fms post=%.1fms toks=%d",
+                _total_ms, _drains_ms, _sched_ms,
+                _dispatch_ms, _exec_wait_ms, _sample_ms, _post_ms, _toks,
+            )
 
         # Parallel prefill: home GPU checks for arrived remote chunks.
         if self.sage_parallel_prefill and self._sage_instance_rank == self._sage_home_rank:
@@ -954,10 +1076,11 @@ class EngineCore:
 
         return engine_core_outputs, scheduler_output.total_num_scheduled_tokens > 0
 
-    def _process_chunk_completions(self, scheduler_output) -> None:
+    def _process_chunk_completions(self, scheduler_output) -> set[str]:
         """Process completed chunk requests and trigger blending when ready."""
         # Get completed request IDs from scheduler output
         finished_req_ids = set(scheduler_output.finished_req_ids)
+        self._sage_cleanup_finished_parents(finished_req_ids | set(self.scheduler.finished_req_ids))
 
         # Filter for chunk request completions
         chunk_completions = {
@@ -966,7 +1089,7 @@ class EngineCore:
         }
 
         if not chunk_completions:
-            return
+            return set()
 
         # Check which parents are ready for blending
         parents_ready = self._handle_chunk_completion(chunk_completions)
@@ -982,6 +1105,7 @@ class EngineCore:
                 )
                 # Clean up state on failure
                 self._cleanup_chunk_state(parent_id)
+        return chunk_completions
 
     def post_step(self, model_executed: bool) -> None:
         # When using async scheduling we can't get draft token ids in advance,
@@ -1283,7 +1407,19 @@ class EngineCore:
                             )
                             merged_mm_features.append(adjusted)
                         else:
-                            merged_mm_features.append(feat)
+                            # Wrap in a NEW feature (don't append the chunk's
+                            # own object). SAGE_STRIP_PARENT_MM below does
+                            # `_feat.data = shallow_copy(...)` + del — if _feat
+                            # IS the chunk's feature (token_offset==0 first
+                            # chunk), that strips the chunk's video_embeds
+                            # before it's encoded, dropping its slice (660 vs
+                            # 880). The token_offset>0 branch already wraps.
+                            merged_mm_features.append(MultiModalFeatureSpec(
+                                data=feat.data,
+                                modality=feat.modality,
+                                identifier=feat.identifier,
+                                mm_position=feat.mm_position,
+                            ))
                 elif chunk_id in remote_grid_thw and _ref_feat is not None:
                     # Remote chunk: reconstruct from image_grid_thw.
                     # Scan tokens for vision_start to find image positions.
@@ -1322,6 +1458,62 @@ class EngineCore:
                             img_idx += 1
                 token_offset += len(chunk_tokens)
 
+        # SAGE_STRIP_PARENT_MM (default ON): the parent's merged_mm_features
+        # carry the full encoded vision payload (32 video chunks ~> hundreds
+        # of MB of pixel_values_videos). Strip just the HEAVY keys (the
+        # encoded tensors) but KEEP small metadata keys like video_grid_thw
+        # and second_per_grid_ts — those are needed by:
+        #   - qwen3_vl.iter_mm_grid_hw (model_executor/models/qwen3_vl.py:1607)
+        #     for M-RoPE position computation
+        #   - gpu_model_runner _update_states (line 876) via _init_mrope_positions
+        # The encoder itself is skipped because chunks already ran it and
+        # LMCache loads the embeddings via model._lmcache_blender_mm_embeds.
+        # Both worker .data consumers in gpu_model_runner.py (1119/2380)
+        # guard with `is not None` — leaving the dict with metadata only
+        # is fine; encoder fallback simply doesn't fire for these features.
+        #
+        # CRITICAL: shallow-copy feat.data BEFORE stripping. mm_chunker.py
+        # gives all 32 chunks the SAME mmf.data reference (see line 279),
+        # and parent assembly fires at chunk-arrival time (line 687), well
+        # before scheduler dispatches all chunks. Mutating the shared dict
+        # in place strips the still-pending chunks' encoder inputs and
+        # causes their dispatch to crash at sanity_check_mm_encoder_outputs.
+        if (
+            merged_mm_features
+            and os.environ.get("SAGE_STRIP_PARENT_MM", "1") == "1"
+        ):
+            from copy import copy as _shallow_copy
+            _heavy_keys = (
+                "pixel_values_videos",
+                "pixel_values",
+                "image_embeds",
+                "video_embeds",
+                "audio_embeds",
+                "input_features",
+            )
+            _stripped_keys = 0
+            _stripped_feats = 0
+            for _feat in merged_mm_features:
+                if _feat.data is None:
+                    continue
+                _has_heavy = any(_k in _feat.data for _k in _heavy_keys)
+                if not _has_heavy:
+                    continue
+                _feat.data = _shallow_copy(_feat.data)
+                for _k in _heavy_keys:
+                    if _k in _feat.data:
+                        del _feat.data[_k]
+                        _stripped_keys += 1
+                _stripped_feats += 1
+            if _stripped_feats:
+                logger.warning(
+                    "[SAGE_STRIP_PARENT_MM] parent=%s stripped %d heavy "
+                    "keys across %d/%d mm_features (kept grid_thw etc. "
+                    "for M-RoPE; blend uses _lmcache_blender_mm_embeds)",
+                    parent_id, _stripped_keys, _stripped_feats,
+                    len(merged_mm_features),
+                )
+
         parent_request = Request(
             request_id=parent_id,
             prompt_token_ids=full_tokens,
@@ -1340,6 +1532,11 @@ class EngineCore:
             parent_request_id=parent_id,
             total_chunks=self.concurrent_total_chunks.get(parent_id),
             query_token_count=self._concurrent_query_token_count.get(parent_id, 0),
+            sage_repair_ranges=getattr(
+                template_request, "sage_repair_ranges", None
+            ),
+            pin_session=getattr(template_request, "pin_session", None),
+            pin_release=getattr(template_request, "pin_release", False),
         )
         parent_request.sage_chunk_boundaries = chunk_boundaries
         return parent_request
@@ -2167,6 +2364,12 @@ class EngineCore:
             parent_request.num_computed_tokens = min(
                 total_tokens, prompt_len - 1,
             )
+            # The parent's pre-assigned block count is not a cache hit. Report
+            # the actual native-APC reuse observed by its history-bearing first
+            # child so streaming benchmarks can reject accidental full replay.
+            parent_request.num_cached_tokens = (
+                self.scheduler.pop_sage_parent_prefix_cached_tokens(parent_id)
+            )
 
             logger.info(
                 f"[SAGE_ZERO_COPY] Parent {parent_id}: prompt_len={prompt_len}, "
@@ -2199,16 +2402,20 @@ class EngineCore:
         self._partial_cleanup_chunk_state(parent_id)
         if self._sage_parent_fits(parent_request):
             self.scheduler.add_request(parent_request)
+            self._sage_arm_blend_guard(parent_request)
+        elif os.environ.get("SAGE_ENGINE_BACKPRESSURE", "1") != "0":
+            # ENGINE-SIDE BACKPRESSURE (default): queue the assembled parent
+            # until KV frees; _drain_sage_pending_parents (step() top) admits it
+            # in FIFO order once running requests release blocks. With zero-copy
+            # the parent reuses its chunks' blocks so this rarely fires, but it
+            # makes the engine self-protect instead of crashing.
+            self._sage_pending_parents.append((parent_id, parent_request))
+            logger.info(
+                "[SAGE_BACKPRESSURE] Queued parent %s; pending_parents=%d "
+                "(KV too tight to admit immediately)",
+                parent_id, len(self._sage_pending_parents),
+            )
         else:
-            # DEBUG MODE: parent admission should never fail when the
-            # controller has reserved correctly. Original queueing logic
-            # preserved below for reference.
-            # self._sage_pending_parents.append((parent_id, parent_request))
-            # logger.info(
-            #     "[SAGE_BACKPRESSURE] Queued parent %s; pending=%d "
-            #     "(KV too tight to admit immediately)",
-            #     parent_id, len(self._sage_pending_parents),
-            # )
             kvm = self.scheduler.kv_cache_manager
             free = kvm.block_pool.get_num_free_blocks()
             needed = self._sage_request_block_need(parent_request, kvm)
@@ -2230,6 +2437,55 @@ class EngineCore:
             (_time.perf_counter() - _t_launch) * 1000,
         )
         logger.info(f"Final request {parent_id} first 100 token ids: {parent_request.prompt_token_ids[:100]}")
+
+    def _sage_arm_blend_guard(self, parent_request) -> None:
+        """Register a launching parent as 'mid-blend'. While ANY parent is
+        blending, the scheduler defers new low-priority (background) admissions
+        so the blend's forwards run contiguously instead of being stretched
+        across interleaved secondary prefills (which inflates pb's TTFT under
+        heavy background load). The guard is STATE, not a step count: it clears
+        the moment the blend emits its first token (see _sage_update_blend_guard),
+        so it adapts to blend duration with no magic N. Gated by
+        SAGE_BLEND_GANG_SCHED=1 (0/unset = off)."""
+        if os.environ.get("SAGE_BLEND_GANG_SCHED", "0") == "0":
+            return
+        if not hasattr(self, "_sage_blending"):
+            self._sage_blending = {}
+        self._sage_blending[id(parent_request)] = parent_request
+
+    def _sage_update_blend_guard(self) -> None:
+        """Recompute the gang-schedule guard each step. Either guard ON =>
+        scheduler defers new low-priority (background) admissions.
+
+        BLEND guard (SAGE_BLEND_GANG_SCHED): ON while a SAGE parent is mid-blend
+        (no first token yet); self-terminating on first token / finish.
+        DECODE guard (SAGE_DECODE_GANG_SCHED): ON while ANY primary (priority-0)
+        request is running+unfinished -- extends suppression through the whole
+        prefill+decode, and covers plain chunk/lookahead too (not just SAGE
+        parents). This is the 'protect the primary, sacrifice reclamation' end
+        of the latency<->throughput dial."""
+        guard = 0
+        bl = getattr(self, "_sage_blending", None)
+        if bl:
+            for k, req in list(bl.items()):
+                done = getattr(req, "num_output_tokens", 0) >= 1
+                if not done:
+                    try:
+                        from vllm.v1.request import RequestStatus
+                        done = RequestStatus.is_finished(req.status)
+                    except Exception:
+                        done = False
+                if done:
+                    del bl[k]
+            if bl:
+                guard = 1
+        if not guard and os.environ.get("SAGE_DECODE_GANG_SCHED", "0") != "0":
+            try:
+                guard = 1 if any(getattr(r, "priority", 0) == 0
+                                 for r in self.scheduler.running) else 0
+            except Exception:
+                guard = 0
+        self.scheduler._sage_blend_guard = guard
 
     def _sage_check_deadlock(self) -> None:
         """Detect SAGE chunk-pin deadlock and fail fast.
@@ -2261,9 +2517,26 @@ class EngineCore:
             + len(self._sage_pending_parents)
         )
 
-        # No progress = queue size unchanged AND non-empty.
+        # Real engine progress: total computed tokens across running requests.
+        # If this advances, the engine is doing work (prefill OR decode) and
+        # memory WILL eventually free -> not a deadlock, however full the pool.
+        # (decode-N holds the full context KV for the whole decode, pinning the
+        # pool at ~99% for many steps while still progressing -- the old
+        # queue-size-only check false-fired in that heavy-but-progressing case.)
+        try:
+            progress = sum(getattr(r, "num_computed_tokens", 0)
+                           for r in self.scheduler.running)
+        except Exception:
+            progress = 0
+        made_progress = progress != getattr(self, "_sage_last_progress", -1)
+        self._sage_last_progress = progress
+
+        # No progress = SAGE queue stuck non-empty AND no token-level forward
+        # progress anywhere in the running set.
         no_progress = (
-            queue_size > 0 and queue_size == self._sage_last_queue_size
+            queue_size > 0
+            and queue_size == self._sage_last_queue_size
+            and not made_progress
         )
         self._sage_last_queue_size = queue_size
 
@@ -2273,13 +2546,19 @@ class EngineCore:
             self._sage_stuck_steps = 0
 
         # ~200 consecutive stuck steps ≈ a few seconds of true stall.
-        # Tune up if false positives appear at heavy-but-progressing load.
         if self._sage_stuck_steps > 200:
             stalled_parents = [
                 pid
                 for pid, expected in self.concurrent_total_chunks.items()
                 if 0 < len(self.chunk_completion.get(pid, set())) < expected
             ]
+            # ONLY a partial-pin parent (some chunks prefilled + pinned, siblings
+            # can't admit, parent can't blend, pinned chunks not preemptible) is a
+            # TRUE circular deadlock. Whole-deferred parents are merely waiting for
+            # memory that running requests will free -> keep waiting, don't crash.
+            if not stalled_parents:
+                self._sage_stuck_steps = 0
+                return
             raise RuntimeError(
                 f"SAGE concurrent-prefill deadlock detected: "
                 f"KV at {util*100:.1f}% utilization, "
@@ -2304,7 +2583,7 @@ class EngineCore:
             num_encoder_tokens=0,
         )
 
-    def _sage_pending_waiting_demand(self, kvm) -> int:
+    def _sage_pending_waiting_demand(self, kvm, max_priority=None) -> int:
         """Sum the block demand of requests already in vLLM's WAITING
         queue. They were admitted before us and will be allocated by
         scheduler.schedule() ahead of any newly-admitted request, so
@@ -2313,10 +2592,41 @@ class EngineCore:
         point-in-time hole — without it, every chunk in a 48-burst
         sees `free_blocks` as if no other chunk had been admitted.
         Cost: O(len(waiting)), small at our scale.
+
+        Only requests the scheduler allocates AHEAD of the new one actually
+        compete for blocks. Under PRIORITY policy that's the waiting requests
+        with priority <= max_priority; strictly-lower-priority waiting requests
+        (e.g. background secondary) are scheduled AFTER a higher-priority
+        parent, so charging them here would starve the primary behind a
+        low-priority backlog. max_priority=None counts all (legacy/FCFS).
         """
         total = 0
         for req in self.scheduler.waiting:
+            if max_priority is not None and getattr(req, "priority", 0) > max_priority:
+                continue
             total += self._sage_request_block_need(req, kvm)
+        return total
+
+    def _sage_preemptible_blocks(self, request) -> int:
+        """Blocks held by RUNNING requests of strictly lower priority than
+        `request`. Under PRIORITY policy the scheduler EVICTS these to admit a
+        higher-priority request (scheduler.py ~405: preempts
+        max(running, key=(priority, arrival))), so counting them as available
+        lets the SAGE admit-gate mirror vLLM's flow — admit the parent and let
+        the scheduler preempt the low-priority holders — instead of starving
+        the SAGE-concurrent primary behind a free-blocks-only check. Returns 0
+        under FCFS (its preemption isn't priority-ordered, so we must not assume
+        any running request is safely preemptible)."""
+        sched = self.scheduler
+        if getattr(getattr(sched, "policy", None), "name", None) != "PRIORITY":
+            return 0
+        my_prio = getattr(request, "priority", 0)
+        block_size = self.vllm_config.cache_config.block_size
+        total = 0
+        for r in sched.running:
+            if getattr(r, "priority", 0) > my_prio:
+                total += (getattr(r, "num_computed_tokens", 0)
+                          + block_size - 1) // block_size
         return total
 
     def _sage_parent_fits(self, parent_request) -> bool:
@@ -2338,7 +2648,11 @@ class EngineCore:
         """
         sched = self.scheduler
 
-        if len(sched.running) >= sched.max_num_running_reqs:
+        my_prio = getattr(parent_request, "priority", 0)
+        preemptible = self._sage_preemptible_blocks(parent_request)
+
+        if (len(sched.running) >= sched.max_num_running_reqs
+                and preemptible == 0):
             return False
 
         try:
@@ -2347,8 +2661,9 @@ class EngineCore:
             return True
 
         needed = self._sage_request_block_need(parent_request, kvm)
-        free = kvm.block_pool.get_num_free_blocks()
-        pending = self._sage_pending_waiting_demand(kvm)
+        free = kvm.block_pool.get_num_free_blocks() + preemptible
+        pending = self._sage_pending_waiting_demand(kvm, max_priority=my_prio)
+
         return needed <= free - pending
 
     def _sage_chunk_fits(self, chunk_request) -> bool:
@@ -2365,7 +2680,17 @@ class EngineCore:
         """
         sched = self.scheduler
 
-        if len(sched.running) >= sched.max_num_running_reqs:
+        my_prio = getattr(chunk_request, "priority", 0)
+        # Lower-priority RUNNING requests are preemptible: under PRIORITY policy
+        # the scheduler evicts them to admit this higher-priority parent, so
+        # count their blocks as available (mirror vLLM's flow) rather than
+        # starving the primary behind a free-only check.
+        preemptible = self._sage_preemptible_blocks(chunk_request)
+
+        # Running-count cap: refuse only if at the cap AND there is no
+        # lower-priority running request to evict (preempting one frees a slot).
+        if (len(sched.running) >= sched.max_num_running_reqs
+                and preemptible == 0):
             return False
 
         try:
@@ -2373,8 +2698,23 @@ class EngineCore:
         except AttributeError:
             return True
 
-        free = kvm.block_pool.get_num_free_blocks()
-        pending = self._sage_pending_waiting_demand(kvm)
+        free = kvm.block_pool.get_num_free_blocks() + preemptible
+        pending = self._sage_pending_waiting_demand(kvm, max_priority=my_prio)
+
+        # A streaming SAGE parent can replace the same session's previously
+        # pinned prefix. Those blocks are not on the free queue, but the first
+        # history-bearing child can acquire them through an APC hit, so count
+        # them as reusable capacity for this parent's atomic admission gate.
+        pin_session = getattr(chunk_request, "pin_session", None)
+        if (
+            pin_session is not None
+            and getattr(sched, "_sage_prefix_pin", False)
+        ):
+            pinned = getattr(sched, "_sage_pinned_sessions", {}).get(
+                pin_session
+            )
+            if pinned:
+                free += max((len(blocks) for blocks in pinned), default=0)
 
         parent_id = getattr(chunk_request, "parent_request_id", None)
         if parent_id is not None and parent_id in self._sage_parent_promised_blocks:
@@ -2391,11 +2731,31 @@ class EngineCore:
             # First chunk of a parent we have a total-tokens estimate for.
             # Reserve the parent's full block budget (prompt tokens +
             # 1 block of slack for the parent's final add_request tail).
+            # Under PCP, KV is sequence-sharded across world_size ranks
+            # (interleaved 1/P storage), so the per-rank block need is
+            # parent_total_tokens / P, not the full total. Without this,
+            # the check spuriously rejects at PCP > 1 because it compares
+            # an unsharded "parent_needed" against per-rank free_blocks.
             block_size = self.vllm_config.cache_config.block_size
             total_tokens = self._sage_parent_total_tokens[parent_id]
-            parent_needed = (
-                (total_tokens + block_size - 1) // block_size + 1
+            # PCP world size comes from vllm_config — `get_pcp_group()`
+            # is only valid in worker processes; EngineCore doesn't
+            # participate in PCP collectives and would see size 1 there.
+            pcp_world = max(1, int(
+                self.vllm_config.parallel_config.prefill_context_parallel_size
+            ))
+            per_rank_tokens = (
+                (total_tokens + pcp_world - 1) // pcp_world
             )
+            parent_needed = (
+                (per_rank_tokens + block_size - 1) // block_size + 1
+            )
+            from vllm.v1.engine.sage_completion_budget import completion_budget
+            template = self.concurrent_parent_template.get(parent_id)
+            if template is not None:
+                exact = completion_budget(template, block_size, pcp_world)
+                if exact is not None:
+                    parent_needed = exact[3]
             promised_by_others = sum(
                 n for pid, n in self._sage_parent_promised_blocks.items()
                 if pid != parent_id
@@ -2409,23 +2769,80 @@ class EngineCore:
         needed = self._sage_request_block_need(chunk_request, kvm)
         return needed <= free - pending
 
+    def _admit_or_defer_sage_chunk(self, request: Request) -> None:
+        """Apply the existing admission/backpressure policy to one child."""
+        parent_id = request.parent_request_id
+        if self._sage_chunk_fits(request):
+            self.scheduler.add_request(request)
+            logger.info(
+                "[SAGE_CONCURRENT] Added chunk request %s "
+                "(chunk_id=%s, position=%s, total_chunks=%s) "
+                "for parent %s on rank=%d",
+                request.request_id,
+                request.chunk_id,
+                request.position,
+                request.total_chunks,
+                parent_id,
+                self._sage_instance_rank,
+            )
+            return
+        if os.environ.get("SAGE_ENGINE_BACKPRESSURE", "1") != "0":
+            self._sage_pending_chunks.append(request)
+            logger.info(
+                "[SAGE_BACKPRESSURE] Queued chunk %s (parent=%s, pos=%s); "
+                "pending_chunks=%d (KV too tight to admit now)",
+                request.request_id, parent_id, request.position,
+                len(self._sage_pending_chunks),
+            )
+            return
+        kvm = self.scheduler.kv_cache_manager
+        free = kvm.block_pool.get_num_free_blocks()
+        pending = self._sage_pending_waiting_demand(kvm)
+        promised = sum(self._sage_parent_promised_blocks.values())
+        ptt = self._sage_parent_total_tokens.get(parent_id)
+        raise RuntimeError(
+            f"[SAGE_DEBUG] Chunk admission rejected — controller "
+            f"over-admitted. parent={parent_id} "
+            f"chunk={request.request_id} pos={request.position}/"
+            f"{request.total_chunks} parent_total_tokens={ptt} "
+            f"free_blocks={free} waiting_demand={pending} "
+            f"promised_other_parents={promised}. "
+            "If controller-side reservation is correct this should never "
+            "trigger; check BackendMemoryTracker and the qwen32b_8008 "
+            "backend KV profile."
+        )
+
     def _drain_sage_pending_chunks(self) -> None:
-        """Admit queued SAGE chunks while KV has room. FIFO by submit
-        time so chunks for one parent generally admit close together.
+        """Admit queued SAGE chunks while KV has room.
+
+        SCAN, don't strict-FIFO-with-break: an un-admittable NEW parent's first
+        chunk at the queue head must NOT block already-promised parents' sibling
+        chunks behind it. Those siblings always fit (covered by their parent's
+        reservation, see _sage_chunk_fits), so admitting them lets promised
+        parents complete and free memory. The old `break`-on-head logic
+        head-of-line-deadlocked at heavy over-subscription (e.g. batch-16 x 32K):
+        the head new-parent chunk never fit, the promised siblings behind it
+        never admitted, so no parent completed and nothing freed. Re-scan after
+        each pass so siblings of a parent promised this pass are picked up.
+        `_sage_chunk_fits` accounts for admitted-but-unallocated demand via the
+        WAITING `pending` term, so the scan never over-admits.
         """
         admitted = 0
-        while self._sage_pending_chunks:
-            request = self._sage_pending_chunks[0]
-            if not self._sage_chunk_fits(request):
-                break
-            self._sage_pending_chunks.popleft()
-            self.scheduler.add_request(request)
-            admitted += 1
-            logger.info(
-                "[SAGE_BACKPRESSURE] Admitted chunk %s from queue; "
-                "remaining_chunks=%d",
-                request.request_id, len(self._sage_pending_chunks),
-            )
+        progress = True
+        while progress and self._sage_pending_chunks:
+            progress = False
+            for request in list(self._sage_pending_chunks):
+                if not self._sage_chunk_fits(request):
+                    continue
+                self._sage_pending_chunks.remove(request)
+                self.scheduler.add_request(request)
+                admitted += 1
+                progress = True
+                logger.info(
+                    "[SAGE_BACKPRESSURE] Admitted chunk %s from queue; "
+                    "remaining_chunks=%d",
+                    request.request_id, len(self._sage_pending_chunks),
+                )
         if admitted == 0 and self._sage_pending_chunks:
             logger.debug(
                 "[SAGE_BACKPRESSURE] %d chunk(s) waiting for KV room",
@@ -2440,18 +2857,22 @@ class EngineCore:
         space immediately admits backlogged parents in FIFO order.
         """
         admitted = 0
-        while self._sage_pending_parents:
-            parent_id, parent_request = self._sage_pending_parents[0]
-            if not self._sage_parent_fits(parent_request):
-                break
-            self._sage_pending_parents.popleft()
-            self.scheduler.add_request(parent_request)
-            admitted += 1
-            logger.info(
-                "[SAGE_BACKPRESSURE] Admitted parent %s from queue; "
-                "remaining=%d",
-                parent_id, len(self._sage_pending_parents),
-            )
+        progress = True
+        while progress and self._sage_pending_parents:
+            progress = False
+            for entry in list(self._sage_pending_parents):
+                parent_id, parent_request = entry
+                if not self._sage_parent_fits(parent_request):
+                    continue
+                self._sage_pending_parents.remove(entry)
+                self.scheduler.add_request(parent_request)
+                admitted += 1
+                progress = True
+                logger.info(
+                    "[SAGE_BACKPRESSURE] Admitted parent %s from queue; "
+                    "remaining=%d",
+                    parent_id, len(self._sage_pending_parents),
+                )
         if admitted == 0 and self._sage_pending_parents:
             # Optional: surface tightness once per step (debug-level so
             # we don't spam at INFO).
@@ -2469,6 +2890,8 @@ class EngineCore:
             self._chunk_req_to_position.pop(chunk_id, None)
         self.concurrent_parent_template.pop(parent_id, None)
         self.concurrent_parent_sampling_params.pop(parent_id, None)
+        if hasattr(self, "_sage_gang_seq"):
+            self._sage_gang_seq.pop(parent_id, None)
         self.concurrent_chunk_payloads.pop(parent_id, None)
         self.concurrent_chunk_positions.pop(parent_id, None)
         self.concurrent_total_chunks.pop(parent_id, None)
@@ -2512,6 +2935,8 @@ class EngineCore:
         self.parent_requests.pop(parent_id, None)
         self.concurrent_parent_template.pop(parent_id, None)
         self.concurrent_parent_sampling_params.pop(parent_id, None)
+        if hasattr(self, "_sage_gang_seq"):
+            self._sage_gang_seq.pop(parent_id, None)
         self.concurrent_chunk_payloads.pop(parent_id, None)
         self.concurrent_chunk_positions.pop(parent_id, None)
         self.concurrent_total_chunks.pop(parent_id, None)
@@ -2533,6 +2958,316 @@ class EngineCore:
                     self._sage_layer_arrivals.pop(k, None)
 
     # ==================== End Concurrent Prefill Methods ====================
+
+    def _sage_buffer_partition_segment(self, request: Request) -> None:
+        """Buffer one engine-partition submission (a "segment") under its
+        parent. Synthesis happens later in the step loop once all of the
+        parent's segments have arrived."""
+        parent_id = request.parent_request_id
+        if request.prompt_token_ids is None:
+            raise ValueError("partition requests must provide prompt_token_ids.")
+        if request.num_partitions is None or request.num_partitions <= 0:
+            raise ValueError("partition requests must provide num_partitions > 0.")
+        # Reuse guard: a parent already synthesized cannot be resubmitted.
+        # (Do NOT touch _concurrent_consumed_parent_ids here — the synthesized
+        # sub-chunks reuse this parent_id through the legacy path, which would
+        # otherwise trip its own reuse guard.)
+        if parent_id in self._sage_partition_done:
+            raise ValueError(
+                f"parent_request_id={parent_id!r} was already used by a "
+                "previous partition request. request_ids must be unique."
+            )
+        M = request.total_chunks if request.total_chunks is not None else 1
+        seg_idx = request.position if request.position is not None else 0
+        prev_M = self._sage_partition_expected_segments.get(parent_id)
+        if prev_M is None:
+            self._sage_partition_expected_segments[parent_id] = M
+        elif prev_M != M:
+            raise ValueError(
+                f"Inconsistent segment count (total_chunks) for parent "
+                f"{parent_id}: got {M}, expected {prev_M}."
+            )
+        segs = self._sage_partition_segments.setdefault(parent_id, {})
+        if seg_idx in segs:
+            raise ValueError(
+                f"Duplicate position={seg_idx} for partition parent {parent_id}."
+            )
+        segs[seg_idx] = {
+            "tokens": list(request.prompt_token_ids),
+            "mm_features": (
+                list(request.mm_features) if request.mm_features else None
+            ),
+            "num_partitions": int(request.num_partitions),
+            "query_token_count": int(request.query_token_count or 0),
+            "strategy": request.partition_strategy,
+        }
+        self._sage_partition_template.setdefault(parent_id, request)
+        logger.info(
+            "[SAGE_PARTITION] buffered segment parent=%s seg=%d/%d "
+            "n_tokens=%d K=%d strategy=%s",
+            parent_id, seg_idx, M, len(request.prompt_token_ids),
+            request.num_partitions, request.partition_strategy,
+        )
+
+    def _maybe_synthesize_partitions(self) -> None:
+        """Step-loop hook: for each parent whose segments have all arrived,
+        score each segment and synthesize its sub-chunks into the normal
+        concurrent chunk path. Safe to call collective_rpc from here."""
+        if not self._sage_partition_segments:
+            return
+        ready = [
+            pid
+            for pid, segs in self._sage_partition_segments.items()
+            if pid not in self._sage_partition_done
+            and len(segs) >= self._sage_partition_expected_segments.get(pid, 1)
+        ]
+        for parent_id in ready:
+            try:
+                self._synthesize_partition_parent(parent_id)
+            except Exception as e:
+                logger.error(
+                    "[SAGE_PARTITION] synthesis failed for parent %s: %s",
+                    parent_id, e,
+                )
+            finally:
+                self._sage_partition_done.add(parent_id)
+                self._sage_partition_segments.pop(parent_id, None)
+
+    def _sage_score_segment(
+        self, tokens: list, K: int, strategy: str, qtc: int,
+    ) -> list:
+        """Return partition boundary STARTS [0, c1, ...] for one segment by
+        scoring its layer-0 attention on the workers (uniform fallback)."""
+        if K <= 1:
+            return [0]
+        boundaries = None
+        try:
+            results = self.collective_rpc(
+                "sage_score_and_partition",
+                args=(list(tokens), int(K), str(strategy), int(qtc or 0)),
+            )
+            boundaries = next((r for r in results if r), None)
+        except Exception as e:
+            logger.warning(
+                "[SAGE_PARTITION] scoring RPC failed (%s); using uniform.", e,
+            )
+        if not boundaries:
+            n = len(tokens)
+            ctx = max(1, n - int(qtc or 0))
+            cuts = sorted({round(i * ctx / K) for i in range(1, K)} - {0, ctx})
+            boundaries = [0] + cuts
+        return boundaries
+
+    def _synthesize_video_segment(self, seg, tokens, n, K, vmmf, sub_chunks):
+        """Slot-aligned (whole-frame) slicing of a video segment: cut on
+        temporal-slot boundaries (uniform=even, smart=uneven by attention) and
+        slice the pre-encoded video embeds + grid per sub-chunk so each chunk
+        carries a valid sub-grid."""
+        from vllm.v1.engine import sage_mm_slice as _slice
+
+        pos = vmmf.mm_position
+        grid = vmmf.data["video_grid_thw"].data
+        t = int(grid.view(-1)[0].item())          # temporal slots
+        slot_bounds_local = _slice.find_slot_boundaries(pos.is_embed, t)
+        K_eff = max(1, min(K, t))
+
+        encoded = eps = pps = None
+        data = vmmf.data
+        if "video_embeds" in data:
+            encoded = data["video_embeds"].data
+            eps = encoded.shape[0] // t
+        elif "pixel_values_videos" in data:
+            pps = data["pixel_values_videos"].data.shape[0] // t
+
+        if seg["strategy"] == "smart":
+            slot_costs = self._sage_score_video_slots(
+                tokens, vmmf, slot_bounds_local, t, K_eff,
+            )
+            cs, ce, sranges = _slice.smart_slot_plan(
+                pos.offset, slot_bounds_local, K_eff, t, n, slot_costs,
+                min_slots=1, max_slots=max(1, 2 * t // K_eff),
+            )
+        else:
+            cs, ce, sranges = _slice.slot_to_chunk_plan(
+                pos.offset, slot_bounds_local, K_eff, t, n,
+            )
+
+        logger.info(
+            "[SAGE_PARTITION] video segment t=%d K_eff=%d eps=%s encoded=%s "
+            "is_embed_true=%d strategy=%s slots_per_chunk=%s sranges=%s",
+            t, K_eff, eps,
+            (tuple(encoded.shape) if encoded is not None else None),
+            int(pos.is_embed.sum()) if pos.is_embed is not None else -1,
+            seg["strategy"], [s1 - s0 for s0, s1 in sranges], sranges,
+        )
+        for i, (s0, s1) in enumerate(sranges):
+            a, b = cs[i], ce[i]
+            sub_tokens = tokens[a:b]
+            sliced = _slice.slice_mm_feature_at_slots(
+                vmmf, s0, s1, a, len(sub_tokens), pos.offset,
+                slot_bounds_local, encoded_embeds=encoded,
+                embeds_per_slot=eps, patches_per_slot=pps,
+            )
+            sub_chunks.append(
+                (sub_tokens, [sliced] if sliced is not None else None)
+            )
+
+    def _sage_score_video_slots(self, tokens, vmmf, slot_bounds_local, t, K):
+        """Per-slot-boundary attention cost for SMART video grouping: real
+        layer-0 banded attention on the workers (stash embeds, score, TP
+        all-reduce), sampled at frame/slot boundaries. Returns len(t-1).
+        Falls back to flat costs (=> even grouping) on any failure.
+        """
+        import os as _os
+
+        import torch as _torch
+
+        flat = [0.0] * max(0, t - 1)
+        pos = vmmf.mm_position
+        data = vmmf.data
+        if "video_embeds" not in data:
+            return flat
+        embeds = data["video_embeds"].data
+        N = len(tokens)
+        is_mm = _torch.zeros(N, dtype=_torch.bool)
+        if pos.is_embed is not None:
+            end = min(pos.offset + pos.length, N)
+            ie = pos.is_embed
+            is_mm[pos.offset:end] = (
+                ie[: end - pos.offset].bool()
+                if hasattr(ie, "bool") else _torch.tensor(ie[: end - pos.offset]).bool()
+            )
+        else:
+            is_mm[pos.offset:min(pos.offset + pos.length, N)] = True
+        slot_bounds_tok = [pos.offset + b for b in slot_bounds_local]
+        try:
+            results = self.collective_rpc(
+                "sage_score_video_slots",
+                args=(
+                    list(tokens), embeds, is_mm, slot_bounds_tok, int(K),
+                    int(_os.environ.get("SAGE_PARTITION_BLOCK", "64")),
+                    float(_os.environ.get("SAGE_PARTITION_DELTA", "0.5")),
+                    int(_os.environ.get("SAGE_PARTITION_SINK_SKIP", "4")),
+                ),
+            )
+            costs = next((r for r in results if r), None)
+        except Exception as e:
+            logger.warning("[SAGE_PARTITION] video slot scoring failed: %s", e)
+            costs = None
+        if not costs or len(costs) < (t - 1):
+            return flat
+        logger.info("[SAGE_PARTITION] video slot_costs=%s",
+                    [round(c, 3) for c in costs])
+        return list(costs)
+
+    def _synthesize_partition_parent(self, parent_id: str) -> None:
+        """Score every segment of a parent, slice into sub-chunks, and feed
+        them through the normal concurrent chunk path under one parent."""
+        segs = self._sage_partition_segments[parent_id]
+        M = self._sage_partition_expected_segments.get(parent_id, 1)
+        template = self._sage_partition_template[parent_id]
+
+        sub_chunks: list[tuple[list, object]] = []  # (tokens, mm_features)
+        for seg_idx in range(M):
+            seg = segs.get(seg_idx)
+            if seg is None:
+                raise ValueError(
+                    f"missing segment {seg_idx} for parent {parent_id}"
+                )
+            tokens = seg["tokens"]
+            n = len(tokens)
+            K = seg["num_partitions"]
+            seg_mm = seg["mm_features"]
+
+            # Video segments: cut on whole-frame (temporal-slot) boundaries and
+            # slice the video embeds/grid per sub-chunk (each chunk gets a valid
+            # sub-grid). Text segments: token-position cuts.
+            vmmf = None
+            if seg_mm:
+                for f in seg_mm:
+                    if getattr(f, "modality", None) == "video":
+                        vmmf = f
+                        break
+            if vmmf is not None:
+                self._synthesize_video_segment(seg, tokens, n, K, vmmf, sub_chunks)
+                continue
+
+            boundaries = self._sage_score_segment(
+                tokens, K, seg["strategy"], seg["query_token_count"],
+            )
+            # Slice into sub-chunks; the last sub-chunk runs to the segment end
+            # so the suffix (question tokens) rides along with it. mm rides on
+            # the first sub-chunk (offsets relative to the segment start).
+            starts = list(boundaries) + [n]
+            first_sub = True
+            for i in range(len(boundaries)):
+                s, e = starts[i], starts[i + 1]
+                if e <= s:
+                    continue
+                sub_chunks.append((tokens[s:e], seg_mm if first_sub else None))
+                first_sub = False
+
+        P = len(sub_chunks)
+        if P == 0:
+            raise ValueError(f"no sub-chunks synthesized for parent {parent_id}")
+        parent_qtc = int(segs.get(M - 1, {}).get("query_token_count", 0) or 0)
+        parent_total_tokens = sum(len(t) for t, _ in sub_chunks)
+        logger.info(
+            "[SAGE_PARTITION] parent=%s synthesized %d sub-chunk(s) from %d "
+            "segment(s) total_tokens=%d qtc=%d",
+            parent_id, P, M, parent_total_tokens, parent_qtc,
+        )
+
+        for pos, (sub_tokens, sub_mm) in enumerate(sub_chunks):
+            is_last = pos == P - 1
+            self._sage_partition_chunk_seq += 1
+            synth = self._build_synth_chunk_ecr(
+                template, parent_id,
+                chunk_id=self._sage_partition_chunk_seq,
+                position=pos,
+                total_chunks=P,
+                tokens=sub_tokens,
+                mm_features=sub_mm,
+                query_token_count=parent_qtc if is_last else 0,
+                parent_total_tokens=parent_total_tokens,
+            )
+            req, _ = self.preprocess_add_request(synth)
+            self.add_request(req)
+
+    def _build_synth_chunk_ecr(
+        self, template: Request, parent_id: str, chunk_id: int,
+        position: int, total_chunks: int, tokens: list, mm_features,
+        query_token_count: int, parent_total_tokens: int,
+    ) -> EngineCoreRequest:
+        """Build a synthesized physical-chunk EngineCoreRequest from a buffered
+        segment's template (legacy concurrent chunk: partition_strategy=None)."""
+        from copy import deepcopy
+
+        return EngineCoreRequest(
+            # "_chunk_" so the frontend's _is_concurrent_chunk_output filters
+            # these synthesized sub-chunk outputs (only the parent surfaces).
+            request_id=f"{parent_id}_chunk_{chunk_id}",
+            prompt_token_ids=list(tokens),
+            mm_features=mm_features,
+            sampling_params=deepcopy(template.sampling_params),
+            pooling_params=template.pooling_params,
+            eos_token_id=template.eos_token_id,
+            arrival_time=template.arrival_time,
+            lora_request=template.lora_request,
+            cache_salt=template.cache_salt,
+            data_parallel_rank=None,
+            client_index=template.client_index,
+            request_type="concurrent",
+            parent_request_id=parent_id,
+            chunk_id=chunk_id,
+            position=position,
+            total_chunks=total_chunks,
+            parent_total_tokens=parent_total_tokens,
+            query_token_count=query_token_count,
+            home_kv_address=template.home_kv_address,
+            partition_strategy=None,
+            num_partitions=None,
+        )
 
     def preprocess_add_request(self, request: EngineCoreRequest) -> tuple[Request, int]:
         """Preprocess the request.
@@ -2887,6 +3622,9 @@ class EngineCoreProc(EngineCore):
                 self._sage_run_pipelined_recompute(req[1], req[2])
                 continue
             self._handle_client_request(*req)
+            # Synthesize partition sub-chunks now so scheduler.has_requests()
+            # becomes true and this gate loop can exit into the engine step.
+            self._maybe_synthesize_partitions()
 
         if waited:
             logger.debug("EngineCore loop active.")
@@ -2901,6 +3639,7 @@ class EngineCoreProc(EngineCore):
                 self._sage_run_pipelined_recompute(req[1], req[2])
                 continue
             self._handle_client_request(*req)
+            self._maybe_synthesize_partitions()
 
     def _process_engine_step(self) -> bool:
         """Called only when there are unfinished local requests."""

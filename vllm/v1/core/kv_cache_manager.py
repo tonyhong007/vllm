@@ -116,6 +116,31 @@ class KVCacheManager:
         # potential configs we could expose in the future.
         self.prefix_cache_stats = PrefixCacheStats() if log_stats else None
 
+        self.block_size: int | None = None
+        if self.enable_caching:
+            assert (
+                len(
+                    set(
+                        g.kv_cache_spec.block_size
+                        for g in kv_cache_config.kv_cache_groups
+                    )
+                )
+                == 1
+            ), "Only one block size is supported for now"
+            self.block_size = kv_cache_config.kv_cache_groups[
+                0
+            ].kv_cache_spec.block_size
+
+            # PCP and DCP both use interleaved 1/N storage: each rank
+            # stores tokens at positions p where (p // interleave_size) %
+            # total_cp_world_size == this rank. block_size is scaled by
+            # total_cp_world_size so each logical block holds N× more
+            # tokens (1 token per rank).
+            if dcp_world_size * pcp_world_size > 1:
+                assert len(kv_cache_config.kv_cache_groups) == 1
+                self.block_size *= dcp_world_size * pcp_world_size
+
+
         self.coordinator = get_kv_cache_coordinator(
             kv_cache_config=kv_cache_config,
             max_model_len=self.max_model_len,
@@ -129,6 +154,12 @@ class KVCacheManager:
         )
         self.num_kv_cache_groups = len(kv_cache_config.kv_cache_groups)
         self.block_pool = self.coordinator.block_pool
+        if self.block_pool.sage_pressure and (
+            self.num_kv_cache_groups != 1 or dcp_world_size != 1 or pcp_world_size != 1
+            or self.block_size != hash_block_size
+            or type(self.coordinator.single_type_managers[0]).__name__ != "FullAttentionManager"
+        ):
+            raise ValueError("SAGE_KV_PRESSURE_LOG requires one full-attention KV group without context parallelism")
         self.kv_cache_config = kv_cache_config
 
         # Pre-constructed KVCacheBlocks with no blocks, callers should use this
@@ -201,6 +232,14 @@ class KVCacheManager:
                 preempted=request.num_preemptions > 0,
             )
 
+        if self.block_pool.sage_pressure:
+            from vllm.v1.core.kv_cache_utils import make_block_hash_with_group_id
+            # Exclude the mandatory final-logit block and partial tail, which
+            # cannot be reused even in a cache with unlimited capacity.
+            count = max(request.num_prompt_tokens - 1, 0) // self.block_size
+            keys = [make_block_hash_with_group_id(key, 0) for key in request.block_hashes[:count]]
+            self.block_pool.sage_pressure.lookup(request, keys, num_new_computed_tokens,
+                self.block_size, self.block_pool.cached_block_hash_to_block.get_one_block)
         return self.create_kv_cache_blocks(computed_blocks), num_new_computed_tokens
 
     def allocate_slots(

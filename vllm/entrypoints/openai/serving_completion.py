@@ -223,6 +223,13 @@ class OpenAIServingCompletion(OpenAIServing):
                         trace_headers=trace_headers,
                     )
                 else:
+                    # Native-session equivalence tests need the existing
+                    # concurrent path on exact token IDs, without chat-template
+                    # re-tokenization. Legacy serving behavior stays unchanged
+                    # when the opt-in native-session mode is disabled.
+                    import os
+                    if os.environ.get('SAGE_NATIVE_SESSIONS', '0') == '1':
+                        engine_prompt.update(self._extract_sage_prompt_metadata(request))
                     engine_request, tokenization_kwargs = await self._process_inputs(
                         request_id_item,
                         engine_prompt,

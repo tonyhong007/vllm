@@ -210,6 +210,7 @@ def _cp_lse_common(
         ctx,
         is_lse_base_on_e=is_lse_base_on_e,
     )
+    assert out.is_contiguous()
     return out, lse
 
 

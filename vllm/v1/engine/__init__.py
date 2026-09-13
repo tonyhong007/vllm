@@ -88,9 +88,37 @@ class EngineCoreRequest(
     # SAGE: number of query/suffix tokens in the last chunk that should
     # always be recomputed during blending (excluded from diff_k selection).
     query_token_count: int | None = None
+    # SAGE deferred repair: absolute [start, end) prompt-token ranges eligible
+    # for the eventual selective repair. None preserves the legacy behavior
+    # of treating every token after the first concurrent chunk as eligible.
+    sage_repair_ranges: list[tuple[int, int]] | None = None
+    # SAGE streaming ingestion: children with the same parent/batch id are
+    # held until batch_size siblings arrive, then admitted together so the
+    # scheduler can place the complete arrival window in one prefill batch.
+    sage_batch_id: int | None = None
+    sage_batch_size: int | None = None
     # SAGE parallel prefill: P2pNcclEngine ZMQ address of the home GPU.
     # Workers use this to send KV after chunk prefill completes.
     home_kv_address: str | None = None
+    # SAGE smart partitioning: per-submission directive. When set ("uniform" |
+    # "smart") the engine further-splits THIS concurrent submission into
+    # num_partitions sub-chunks before prefill (uniform even-split or smart
+    # layer-0-attention cuts), instead of the client pre-splitting. The engine
+    # generates the physical sub-chunk ids (chunk_id omitted). Single-submission
+    # omits total_chunks; multi-submission reuses total_chunks=#submissions and
+    # position=submission index, all under one request_id, aggregated + blended.
+    partition_strategy: str | None = None
+    num_partitions: int | None = None
+    # SAGE prefix pinning (gated by SAGE_PREFIX_PIN): on a NORMAL sequential
+    # request, pin_session pins THIS request's prefix blocks under the session
+    # when it finishes (BlockPool.touch -> ref held -> non-evictable but still
+    # prefix-cache-hittable), dropping the session's previous pin. pin_release
+    # drops the session's pin without holding a new one (terminal step). Used by
+    # streaming-/lookahead-pinned: exact incremental prefill whose reused prefix
+    # cannot be LRU-evicted under memory pressure. parent_total_tokens on step 0
+    # reserves the full budget so concurrent pins never overcommit the pool.
+    pin_session: str | None = None
+    pin_release: bool = False
 
     @property
     def params(self) -> SamplingParams | PoolingParams:
@@ -155,6 +183,11 @@ class EngineCoreOutput(
     # A value greater than 0 indicates that the output is corrupted.
     num_nans_in_logits: int = 0
 
+    # Native input sessions update the prompt before the first generated token.
+    # Carry it with that output so frontend detokenization/usage cannot race an
+    # independent append RPC response.
+    sage_native_prompt_token_ids: list[int] | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -197,6 +230,11 @@ class EngineCoreOutputs(
     # parent in the output_processor so wait_for_request can route
     # the parent's decode tokens back to the caller.
     concurrent_parents_added: list["EngineCoreRequest"] | None = None
+
+    # Completed concurrent children are normally invisible to the frontend.
+    # Streaming SAGE uses this acknowledgement to pace window ingestion while
+    # deliberately keeping the shared parent open until its final child.
+    sage_finished_chunks: set[str] | None = None
 
     # In DP case, used to signal that the current wave of requests
     # has finished and the engines are paused.

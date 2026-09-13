@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 import itertools
+import os
 import time
 from collections import defaultdict
 from collections.abc import Iterable
@@ -219,8 +220,88 @@ class Scheduler(SchedulerInterface):
         self.sage_chunk_to_parent: dict[str, str] = {}
         # parent_id -> list of (chunk_id, blocks, num_tokens, chunk_position) tuples
         self.sage_parent_chunk_blocks: dict[str, list[tuple[str, tuple[list[int], ...], int, int]]] = {}
+        # Native APC hits are measured on the history-bearing first child, but
+        # concurrent child outputs are internal to EngineCore. Preserve that
+        # value so the assembled parent can report the real streaming-prefix
+        # reuse to callers instead of its pre-assigned zero-copy token count.
+        self.sage_parent_prefix_cached_tokens: dict[str, int] = {}
+
+        # SAGE prefix pinning (gated). When a request carries pin_session, on
+        # finish its prefix blocks are pinned (BlockPool.touch -> extra ref ->
+        # non-evictable but still prefix-cache-hittable), and the session's
+        # PREVIOUS pin is dropped (pin-latest / drop-previous), so exactly one
+        # pin per session is held on the newest (longest) prefix. pin_release
+        # drops the pin without holding a new one (terminal step). Enables
+        # exact streaming-/lookahead-pinned prefill that cannot be LRU-evicted.
+        self._sage_prefix_pin = os.environ.get("SAGE_PREFIX_PIN", "0") == "1"
+        # session_id -> list (per kv-cache-group manager) of pinned block lists
+        self._sage_pinned_sessions: dict[str, list[list]] = {}
+        if any(os.environ.get(flag, "0") == "1" for flag in
+               ("SAGE_PIN_LEASES", "SAGE_REVOCABLE_PINS")):
+            raise ValueError("Lease admission is retired; use SAGE_NATIVE_SESSIONS=1")
+        # Deadlock avoidance: pinned blocks are non-evictable, so concurrent pins
+        # must never overcommit the pool. Each session reserves its EXACT footprint
+        # (ceil(parent_total_tokens/block) + 1 decode/rounding slack) atomically on
+        # step 0; step 0 is deferred (kept in WAITING) if it doesn't fit, so
+        # admitted sessions' later steps always fit -> no deadlock. Reservation
+        # released on pin_release. Gated directly on the full pool -> packs to
+        # ~100% and QUEUES the overflow (like vLLM and the concurrent parallel-
+        # prefill path) -- no flat headroom wasted.
+        self._sage_pin_reservations: dict[str, int] = {}   # session -> blocks
+        self._sage_pin_reserved_blocks: int = 0
+        # SAGE_PIN_BANKER=1: TRAJECTORY-AWARE pin admission instead of the
+        # full-footprint-at-step-0 reservation above. Pinned sessions grow
+        # deterministically (streamed prefix fills at the producer rate, holds
+        # through a short tail+decode, then releases), so at SESSION admission we
+        # simulate all active sessions' piecewise-linear hold trajectories and
+        # admit iff the projected PEAK of the summed holds + slack fits the pool.
+        # Growth requests of admitted sessions are NOT gated (the peak check
+        # pre-covered them) -- this is what v1 (per-request keep-one-completable
+        # banker) got wrong: it admitted every young session and then serialized
+        # growth. Staggered streams peak well below sum-of-full-footprints, so
+        # chunk admits its NATURAL concurrency (~5-6 sessions vs the old gate's
+        # 4) while never over-committing (given SAGE_PIN_FILL_RATE tok/s,
+        # SAGE_PIN_REL_S hold-tail, SAGE_PIN_SLACK_BLOCKS headroom). Methods that
+        # never saturated the old gate (lookahead) or never pin (naive/pb) are
+        # unaffected. Off by default.
+        self._sage_pin_banker = os.environ.get("SAGE_PIN_BANKER", "0") == "1"
+        self._sage_pin_fill_rate = float(os.environ.get("SAGE_PIN_FILL_RATE", "363"))
+        self._sage_pin_rel_s = float(os.environ.get("SAGE_PIN_REL_S", "25"))
+        self._sage_pin_slack = int(os.environ.get("SAGE_PIN_SLACK_BLOCKS", "2049"))
+        self._sage_pin_full_need: dict[str, int] = {}      # session -> full blocks
+        # session -> (t_admit, hold0_blocks, full_blocks) for trajectory sim
+        self._sage_pin_traj: dict[str, tuple[float, int, int]] = {}
+        # SAGE secondary reservation bound: when on, a low-priority (secondary)
+        # request is admitted only if its full footprint fits WITHOUT eating into
+        # the pinned primaries' UNFILLED reservation (reserved_pins - current
+        # primary KV usage). Secondary may BORROW the primaries' not-yet-used
+        # reserved space, but reclaimed blocks STICK -- a preempted secondary
+        # (num_computed reset to 0) can't re-admit into space a growing primary
+        # still needs -> no preemption churn -- while the FULL pin reservation
+        # keeps deadlock-freedom (admitted primaries never overcommit). Pairs with
+        # the waiting-loop priority preemption.
+        self._sage_secondary_reserve_bound = (
+            os.environ.get("SAGE_SECONDARY_RESERVE_BOUND", "0") == "1"
+        )
+        # SAGE sequence-slot preemption: block-level preemption only reclaims KV
+        # blocks, but the waiting-admit loop also breaks when the RUNNING set hits
+        # max_num_seqs -- so a waiting high-priority request (a primary) behind a
+        # running set full of long-lived low-priority requests (decode-heavy
+        # secondary) is turned away before it can preempt anything. When on, at that
+        # gate we preempt the lowest-priority STRICTLY-lower-priority running request
+        # to free a SEQUENCE SLOT (mirrors the block-level fix, but for the seq cap),
+        # then admit the primary. Generic: fires for any high-priority waiter.
+        self._sage_seqslot_preempt = (
+            os.environ.get("SAGE_SEQSLOT_PREEMPT", "0") == "1"
+        )
+        self.sage_native_sessions = None
+        if os.environ.get("SAGE_NATIVE_SESSIONS", "0") == "1":
+            from vllm.v1.core.sage_native_sessions import NativeInputSessions
+            self.sage_native_sessions = NativeInputSessions(self)
 
     def schedule(self) -> SchedulerOutput:
+        if self.sage_native_sessions is not None:
+            self.sage_native_sessions.begin_step()
         # NOTE(woosuk) on the scheduling algorithm:
         # There's no "decoding phase" nor "prefill phase" in the scheduler.
         # Each request just has the num_computed_tokens and
@@ -250,9 +331,23 @@ class Scheduler(SchedulerInterface):
         scheduled_timestamp = time.monotonic()
 
         # First, schedule the RUNNING requests.
+        # Priority policy: schedule high-priority running requests FIRST so that
+        # low-priority (background) requests only consume LEFTOVER token budget
+        # each step -- they fill the GPU's idle without slowing high-priority
+        # primaries. vLLM priority otherwise only governs admission + memory
+        # preemption, NOT the per-step compute split, so a running low-priority
+        # request at the front of self.running would steal budget from a
+        # high-priority one. Sorting here makes the background strictly idle-fill.
+        # (Batch order does not affect any request's output, so this is safe.)
+        if self.policy == SchedulingPolicy.PRIORITY:
+            self.running.sort(key=lambda r: (r.priority, r.arrival_time))
         req_index = 0
         while req_index < len(self.running) and token_budget > 0:
             request = self.running[req_index]
+            if (self.sage_native_sessions is not None
+                    and self.sage_native_sessions.defers(request)):
+                req_index += 1
+                continue
 
             if (
                 request.num_output_placeholders > 0
@@ -327,9 +422,20 @@ class Scheduler(SchedulerInterface):
                         num_new_tokens,
                         num_lookahead_tokens=self.num_lookahead_tokens,
                     )
+                    if new_blocks is None and self.sage_native_sessions is not None:
+                        new_blocks = self.sage_native_sessions.allocation_failed(request,
+                            lambda: self.kv_cache_manager.allocate_slots(request,
+                                num_new_tokens, num_lookahead_tokens=self.num_lookahead_tokens))
 
                     if new_blocks is not None:
                         # The request can be scheduled.
+                        break
+
+                    if (self.sage_native_sessions is not None
+                            and self.sage_native_sessions.completion_owner is not None):
+                        # Retry next step after competing running owners have
+                        # been suspended. Native request-level preemption here
+                        # could otherwise discard an already scheduled sibling.
                         break
 
                     # The request cannot be scheduled.
@@ -425,6 +531,27 @@ class Scheduler(SchedulerInterface):
             )
             assert len(scheduled_loras) <= self.lora_config.max_loras
 
+        # SAGE secondary growth buffer: when pinned primaries exist, keep a SMALL
+        # buffer of free blocks so a growing primary takes from the buffer instead
+        # of preempting every step. Total primary growth per step is bounded by the
+        # batch token budget (not per-primary), so ~2 steps' worth suffices. This is
+        # deliberately NOT the unfilled reservation (that would settle secondary at
+        # pool-reserved, identical for both methods -> a tie). With only this small
+        # buffer, secondary fill pool - primary_held - buffer, so the method that
+        # physically HOLDS more KV (chunk) leaves fewer secondary slots than the one
+        # that allocates late (lookahead). Deadlock-freedom still comes from the
+        # full-32K pin admission gate (Sigma reserved <= pool), unchanged.
+        # REMOVED (2026-07-04): the growth buffer's 2-steps-of-token-budget
+        # formula scaled with SAGE_MAX_BATCHED_TOKENS; at mbt=16384 the "small"
+        # buffer became 2048 blocks (~32K tokens ~= 1/3 of a gpu-mem-0.58 pool),
+        # hard-walling secondaries out of pinned methods' pools (lookahead: 66%
+        # KV util with 521 queued, vs naive 87%). Measured: overcommit +
+        # preempt-on-demand (naive, 266 preemptions ~= 5% wasted prefill) beats
+        # the reservation. Deadlock-freedom is unaffected -- it comes from the
+        # full-pin admission gate (_sage_pin_reserve_ok) above, not this buffer.
+        # The sage_unfilled admission check below is now inert (always 0).
+        sage_unfilled = 0
+
         # Use a temporary RequestQueue to collect requests that need to be
         # skipped and put back at the head of the waiting queue later
         skipped_waiting_requests = create_request_queue(self.policy)
@@ -433,9 +560,66 @@ class Scheduler(SchedulerInterface):
         if not preempted_reqs:
             while self.waiting and token_budget > 0:
                 if len(self.running) == self.max_num_running_reqs:
-                    break
+                    # SAGE seq-slot preemption: rather than give up when the running
+                    # set is full, free a slot for a waiting higher-priority request
+                    # by preempting the lowest-priority strictly-lower-priority
+                    # running request. Victim routed to skipped_waiting_requests (so
+                    # this loop's iteration over self.waiting isn't corrupted).
+                    _freed_slot = False
+                    if self._sage_seqslot_preempt and (
+                        self.policy == SchedulingPolicy.PRIORITY
+                    ) and self.running:
+                        _peek = self.waiting.peek_request()
+                        _victim = max(
+                            self.running, key=lambda r: (r.priority, r.arrival_time)
+                        )
+                        if _victim.priority > getattr(_peek, "priority", 0):
+                            self.running.remove(_victim)
+                            if _victim in scheduled_running_reqs:
+                                scheduled_running_reqs.remove(_victim)
+                                token_budget += num_scheduled_tokens.pop(
+                                    _victim.request_id, 0
+                                )
+                                req_to_new_blocks.pop(_victim.request_id, None)
+                                scheduled_spec_decode_tokens.pop(
+                                    _victim.request_id, None
+                                )
+                                scheduled_encoder_inputs.pop(
+                                    _victim.request_id, None
+                                )
+                            self.kv_cache_manager.free(_victim)
+                            self.encoder_cache_manager.free(_victim)
+                            _victim.status = RequestStatus.PREEMPTED
+                            _victim.num_computed_tokens = 0
+                            _victim.num_preemptions += 1
+                            if self.log_stats:
+                                _victim.record_event(
+                                    EngineCoreEventType.PREEMPTED, scheduled_timestamp
+                                )
+                            skipped_waiting_requests.prepend_request(_victim)
+                            preempted_reqs.append(_victim)
+                            _freed_slot = True
+                    if not _freed_slot:
+                        break
 
                 request = self.waiting.peek_request()
+
+                if (self.sage_native_sessions is not None
+                        and self.sage_native_sessions.defers(request)):
+                    self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
+
+                # SAGE blend gang-scheduling: while a parent blend is in flight,
+                # defer NEW low-priority (background) requests so the blend's
+                # forwards run contiguously instead of being stretched across
+                # interleaved secondary prefills. Guard set by EngineCore on
+                # parent launch (gated by SAGE_BLEND_GANG_SCHED).
+                if (getattr(self, "_sage_blend_guard", 0) > 0
+                        and getattr(request, "priority", 0) > 0):
+                    self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
 
                 # KVTransfer: skip request if still waiting for remote kvs.
                 if request.status == RequestStatus.WAITING_FOR_REMOTE_KVS:
@@ -476,6 +660,43 @@ class Scheduler(SchedulerInterface):
                     self.waiting.pop_request()
                     skipped_waiting_requests.prepend_request(request)
                     continue
+
+                # SAGE prefix-pin reservation gate: a pinned session reserves its
+                # FULL budget (parent_total_tokens) atomically on step 0. Defer
+                # step 0 if it doesn't fit the pin budget, so non-evictable pinned
+                # blocks never overcommit the pool -> admitted sessions' later
+                # steps always fit -> no deadlock. Later steps (session already
+                # reserved) always pass. No-op unless gated on + request opted in.
+                if (
+                    self._sage_prefix_pin
+                    and getattr(request, "pin_session", None) is not None
+                    and not self._sage_pin_reserve_ok(request)
+                ):
+                    self.waiting.pop_request()
+                    skipped_waiting_requests.prepend_request(request)
+                    continue
+
+                # SAGE secondary reservation bound: a low-priority (secondary)
+                # request entering at step 0 (new OR just-preempted -> num_computed
+                # reset to 0) is admitted only if its FULL footprint fits beyond the
+                # pinned primaries' unfilled reservation. This keeps `sage_unfilled`
+                # blocks free for growing primaries and stops preempted secondary
+                # from re-grabbing reclaimed blocks (no churn). Non-pinned only.
+                if (
+                    sage_unfilled
+                    and getattr(request, "priority", 0) > 0
+                    and request.num_computed_tokens == 0
+                    and getattr(request, "pin_session", None) is None
+                ):
+                    _bs2 = self.block_size or 16
+                    _sec_need = (
+                        request.num_prompt_tokens + request.max_tokens + _bs2 - 1
+                    ) // _bs2
+                    _free = self.kv_cache_manager.block_pool.get_num_free_blocks()
+                    if _free < sage_unfilled + _sec_need:
+                        self.waiting.pop_request()
+                        skipped_waiting_requests.prepend_request(request)
+                        continue
 
                 num_external_computed_tokens = 0
                 load_kv_async = False
@@ -619,6 +840,68 @@ class Scheduler(SchedulerInterface):
                     delay_cache_blocks=load_kv_async,
                     num_encoder_tokens=num_encoder_tokens,
                 )
+                if new_blocks is None and self.sage_native_sessions is not None:
+                    new_blocks = self.sage_native_sessions.allocation_failed(request,
+                        lambda: self.kv_cache_manager.allocate_slots(request,
+                            num_new_tokens + num_external_computed_tokens,
+                            num_new_local_computed_tokens, new_computed_blocks,
+                            num_lookahead_tokens=effective_lookahead_tokens,
+                            delay_cache_blocks=load_kv_async,
+                            num_encoder_tokens=num_encoder_tokens))
+
+                # SAGE priority reclaim: stock vLLM only preempts for RUNNING
+                # requests, so a WAITING high-priority request (a foreground
+                # primary) behind a pool saturated by RUNNING lower-priority
+                # background (secondary) would starve -- it cannot evict them and
+                # just breaks out. Here, on allocation failure under PRIORITY
+                # policy, preempt the lowest-priority RUNNING request that is
+                # STRICTLY lower priority than this waiting request, then retry,
+                # until it fits or no valid victim remains. Victims are re-queued
+                # via skipped_waiting_requests (prepended after this loop) rather
+                # than self.waiting directly, since we are iterating self.waiting.
+                while (
+                    new_blocks is None
+                    and self.policy == SchedulingPolicy.PRIORITY
+                    and self.running
+                ):
+                    victim = max(
+                        self.running, key=lambda r: (r.priority, r.arrival_time)
+                    )
+                    if victim.priority <= request.priority:
+                        break  # no strictly-lower-priority victim to reclaim from
+                    self.running.remove(victim)
+                    if victim in scheduled_running_reqs:
+                        # Undo any scheduling already done for the victim this step.
+                        scheduled_running_reqs.remove(victim)
+                        token_budget += num_scheduled_tokens.pop(
+                            victim.request_id, 0
+                        )
+                        req_to_new_blocks.pop(victim.request_id, None)
+                        scheduled_spec_decode_tokens.pop(victim.request_id, None)
+                        scheduled_encoder_inputs.pop(victim.request_id, None)
+                    # Manual preempt (mirrors _preempt_request) but routes the
+                    # victim to skipped_waiting_requests so this loop's iteration
+                    # over self.waiting is not corrupted.
+                    self.kv_cache_manager.free(victim)
+                    self.encoder_cache_manager.free(victim)
+                    victim.status = RequestStatus.PREEMPTED
+                    victim.num_computed_tokens = 0
+                    victim.num_preemptions += 1
+                    if self.log_stats:
+                        victim.record_event(
+                            EngineCoreEventType.PREEMPTED, scheduled_timestamp
+                        )
+                    skipped_waiting_requests.prepend_request(victim)
+                    preempted_reqs.append(victim)
+                    new_blocks = self.kv_cache_manager.allocate_slots(
+                        request,
+                        num_new_tokens + num_external_computed_tokens,
+                        num_new_local_computed_tokens,
+                        new_computed_blocks,
+                        num_lookahead_tokens=effective_lookahead_tokens,
+                        delay_cache_blocks=load_kv_async,
+                        num_encoder_tokens=num_encoder_tokens,
+                    )
 
                 if new_blocks is None:
                     logger.debug(
@@ -631,6 +914,7 @@ class Scheduler(SchedulerInterface):
                         num_new_tokens + num_external_computed_tokens,
                     )
                     break
+
 
                 # KVTransfer: the connector uses this info to determine
                 # if a load is needed. Note that
@@ -654,9 +938,12 @@ class Scheduler(SchedulerInterface):
                             num_external_computed_tokens,
                         )
 
-                # Request was already popped from self.waiting
-                # unless it was re-added above due to new_blocks being None.
-                request = self.waiting.pop_request()
+                # Native paused-partition recovery can reorder the waiting
+                # heap during allocation. Retire the exact allocated waiter.
+                if self.sage_native_sessions is not None:
+                    self.sage_native_sessions.remove_allocated_waiter(request)
+                else:
+                    request = self.waiting.pop_request()
                 if load_kv_async:
                     # If loading async, allocate memory and put request
                     # into the WAITING_FOR_REMOTE_KV state.
@@ -806,6 +1093,29 @@ class Scheduler(SchedulerInterface):
             )
             scheduler_output.ec_connector_metadata = ec_meta
 
+        # TEMP DIAGNOSTIC (SAGE_STEP_COMPOSITION=1): per-step composition so slow
+        # step gaps can be attributed to what the step carried. Remove after the
+        # pb medium-stall investigation.
+        if os.environ.get("SAGE_STEP_COMPOSITION", "0") == "1":
+            import time as _time
+            _pf_sec = _pf_prim = _pf_chunk = _dec = 0
+            for _rid, _n in num_scheduled_tokens.items():
+                _req = self.requests.get(_rid)
+                if _n <= 1:
+                    _dec += 1
+                elif "sage_chunk" in _rid:
+                    _pf_chunk += _n
+                elif getattr(_req, "priority", 0) > 0:
+                    _pf_sec += _n
+                else:
+                    _pf_prim += _n
+            logger.info(
+                "[SAGE_STEP_COMP] t=%.3f tot=%d pf_sec=%d pf_prim=%d pf_chunk=%d "
+                "n_dec=%d n_req=%d wait=%d",
+                _time.time(), total_num_scheduled_tokens, _pf_sec, _pf_prim,
+                _pf_chunk, _dec, len(num_scheduled_tokens), len(self.waiting),
+            )
+
         with record_function_or_nullcontext("schedule: update_after_schedule"):
             self._update_after_schedule(scheduler_output)
         return scheduler_output
@@ -832,6 +1142,8 @@ class Scheduler(SchedulerInterface):
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
         request.num_preemptions += 1
+        if self.sage_native_sessions is not None:
+            self.sage_native_sessions.preempted(request)
         if self.log_stats:
             request.record_event(EngineCoreEventType.PREEMPTED, timestamp)
 
@@ -852,6 +1164,8 @@ class Scheduler(SchedulerInterface):
         # 3. If some tokens (e.g. spec tokens) are rejected later, the number of
         #    computed tokens will be adjusted in update_from_output.
         num_scheduled_tokens = scheduler_output.num_scheduled_tokens
+        if self.kv_cache_manager.block_pool.sage_pressure:
+            self.kv_cache_manager.block_pool.sage_pressure.scheduled(self.requests, num_scheduled_tokens)
         for req_id, num_scheduled_token in num_scheduled_tokens.items():
             request = self.requests[req_id]
             request.num_computed_tokens += num_scheduled_token
@@ -1196,6 +1510,11 @@ class Scheduler(SchedulerInterface):
             kv_transfer_params = None
             status_before_stop = request.status
 
+            if (self.sage_native_sessions is not None
+                    and self.sage_native_sessions.observe_output(
+                        request, scheduler_output.num_scheduled_tokens[req_id])):
+                continue
+
             # Check for stop and update request status.
             if new_token_ids:
                 new_token_ids, stopped = self._update_request_with_output(
@@ -1248,6 +1567,9 @@ class Scheduler(SchedulerInterface):
                         trace_headers=request.trace_headers,
                         num_cached_tokens=request.num_cached_tokens,
                         num_nans_in_logits=request.num_nans_in_logits,
+                        sage_native_prompt_token_ids=(list(request.prompt_token_ids)
+                            if hasattr(request, '_sage_native_session')
+                            and request.num_output_tokens == len(new_token_ids) else None),
                     )
                 )
             else:
@@ -1403,7 +1725,20 @@ class Scheduler(SchedulerInterface):
         return len(self.running), len(self.waiting)
 
     def add_request(self, request: Request) -> None:
+        native_runnable = True
+        if self.sage_native_sessions is not None:
+            native_runnable = self.sage_native_sessions.register(request)
         start_time = time.time()
+        # Opt-in contention observer only; preserve the actual enqueue policy.
+        trace_meta = getattr(request.sampling_params, "extra_args", None) or {}
+        if trace_meta.get("sage_pin_trace"):
+            pressure = self.kv_cache_manager.block_pool.sage_pressure
+            if pressure:
+                pressure.emit("pin_enqueued", request_id=request.request_id,
+                    group=trace_meta.get("sage_pin_group"), slot=trace_meta.get("sage_pin_slot"),
+                    final=bool(trace_meta.get("sage_pin_consume")),
+                    is_chunk=bool(getattr(request, "is_chunk_request", False)),
+                    parent_id=getattr(request, "parent_request_id", None))
         logger.info(
             f"Adding request {request.request_id} "
             f"at time {start_time:.3f}s with "
@@ -1412,7 +1747,8 @@ class Scheduler(SchedulerInterface):
             f"status={request.status}.",
         )
 
-        self.waiting.add_request(request)
+        if native_runnable:
+            self.waiting.add_request(request)
         self.requests[request.request_id] = request
         if self.log_stats:
             request.record_event(EngineCoreEventType.QUEUED)
@@ -1463,6 +1799,8 @@ class Scheduler(SchedulerInterface):
 
     def _free_request(self, request: Request) -> dict[str, Any] | None:
         assert request.is_finished()
+        if self.kv_cache_manager.block_pool.sage_pressure:
+            self.kv_cache_manager.block_pool.sage_pressure.finished(request)
 
         delay_free_blocks, kv_xfer_params = self._connector_finished(request)
         self.encoder_cache_manager.free(request)
@@ -1486,6 +1824,10 @@ class Scheduler(SchedulerInterface):
             chunk_position = getattr(request, 'position', None)
             if chunk_position is None:
                 chunk_position = 0
+            if chunk_position == 0:
+                self.sage_parent_prefix_cached_tokens[parent_id] = max(
+                    0, request.num_cached_tokens
+                )
 
             # Store the chunk's blocks for later transfer to parent
             if parent_id not in self.sage_parent_chunk_blocks:
@@ -1546,8 +1888,156 @@ class Scheduler(SchedulerInterface):
                             len(unique), len(blocks) - len(unique),
                         )
                     manager.req_to_blocks[request.request_id] = unique
+        # SAGE prefix pinning: hold an extra ref on this request's prefix blocks
+        # (pin-latest / drop-previous) so the reused prefix survives LRU eviction
+        # across incremental steps. MUST run before kv_cache_manager.free, which
+        # pops req_to_blocks. No-op unless gated on and the request opted in.
+        if (
+            self._sage_prefix_pin
+            and getattr(request, "pin_session", None) is not None
+            and not getattr(request, "is_chunk_request", False)
+        ):
+            self._sage_apply_prefix_pin(request)
         self.kv_cache_manager.free(request)
         del self.requests[request.request_id]
+        if self.sage_native_sessions is not None:
+            self.sage_native_sessions.freed(request)
+
+    def _sage_pin_reserve_ok(self, request: Request) -> bool:
+        """Atomic exact-footprint reservation for a pinned session. Returns True
+        if the request may be admitted now. A session already reserved (any step
+        after step 0) always returns True. Step 0 reserves its EXACT footprint
+        (ceil(parent_total_tokens/block) + 1 slack for the decode token /
+        rounding) iff it fits the FULL pool (reserved + need <= total) -- packs
+        to ~100% and defers (queues) the overflow, no flat headroom. Released on
+        pin_release (see _sage_apply_prefix_pin)."""
+        session = request.pin_session
+        bs = self.block_size or 16
+        total = self.kv_cache_manager.block_pool.num_gpu_blocks
+
+        if self._sage_pin_banker:
+            # Trajectory-aware admission (see __init__ comment). Growth of an
+            # already-admitted session is never gated.
+            if session in self._sage_pin_traj:
+                return True
+            import time as _time
+            now = _time.monotonic()
+            rate = max(self._sage_pin_fill_rate / bs, 1e-6)  # blocks/s
+            rel = self._sage_pin_rel_s
+            full_tokens = (
+                getattr(request, "parent_total_tokens", None) or request.num_tokens
+            )
+            cand_full = (int(full_tokens) + bs - 1) // bs + 1
+            cand_hold0 = min((int(request.num_tokens) + bs - 1) // bs + 1, cand_full)
+            # Build (t_admit, hold_now, full, t_fill, t_rel) for actives + candidate.
+            sess = []
+            for s, (t0, h0, f) in self._sage_pin_traj.items():
+                actual = sum(
+                    len(l) for l in self._sage_pinned_sessions.get(s, [])
+                )
+                h_now = max(actual, min(h0 + rate * (now - t0), f))
+                t_fill = now + max(f - h_now, 0) / rate
+                sess.append((h_now, f, t_fill, t_fill + rel))
+            t_fill_c = now + max(cand_full - cand_hold0, 0) / rate
+            sess.append((cand_hold0, cand_full, t_fill_c, t_fill_c + rel))
+
+            def hold_at(t, h_now, f, t_fill, t_rel):
+                if t >= t_rel:
+                    return 0
+                if t >= t_fill:
+                    return f
+                return h_now + rate * (t - now)
+
+            eps = 1e-3
+            breakpoints = [now] + [tf for _, _, tf, _ in sess] + [
+                tr - eps for _, _, _, tr in sess
+            ]
+            peak = max(
+                sum(hold_at(t, *s4) for s4 in sess) for t in breakpoints
+            )
+            if peak + self._sage_pin_slack <= total:
+                self._sage_pin_traj[session] = (now, cand_hold0, cand_full)
+                self._sage_pin_full_need.setdefault(session, cand_full)
+                logger.info(
+                    "[SAGE_PIN_BANKER] admit session=%s peak=%d/%d active=%d",
+                    session, int(peak), total, len(self._sage_pin_traj),
+                )
+                return True
+            logger.info(
+                "[SAGE_PIN_BANKER] DEFER session=%s peak=%d/%d active=%d",
+                session, int(peak), total, len(self._sage_pin_traj),
+            )
+            return False  # defer session start until the projected peak fits
+
+        if session in self._sage_pin_reservations:
+            return True
+        need_tokens = (
+            getattr(request, "parent_total_tokens", None) or request.num_tokens
+        )
+        # Exact footprint: prefix blocks + 1 slack (decode token / rounding),
+        # mirroring the concurrent path's parent_needed.
+        need_blocks = (int(need_tokens) + bs - 1) // bs + 1
+        if self._sage_pin_reserved_blocks + need_blocks <= total:
+            self._sage_pin_reservations[session] = need_blocks
+            self._sage_pin_reserved_blocks += need_blocks
+            logger.info(
+                "[SAGE_PIN_RESERVE] session=%s +%d blocks -> reserved=%d/%d "
+                "(active=%d)", session, need_blocks,
+                self._sage_pin_reserved_blocks, total,
+                len(self._sage_pin_reservations),
+            )
+            return True
+        return False  # doesn't fit -> defer (queue) until pins release
+
+    def _sage_apply_prefix_pin(self, request: Request) -> None:
+        """Pin request.pin_session's prefix to the newest (longest) prefix and
+        drop the session's previous pin. `touch` holds +1 (block leaves the free
+        queue, stays prefix-cache-hittable); the previous pin's `free_blocks`
+        releases -1. Shared prefix blocks stay >0 (the new pin's +1 lands before
+        the old pin's -1), so they never enter the free queue. pin_release drops
+        the previous pin and holds no new one (terminal step). Runs BEFORE
+        kv_cache_manager.free; the request's own ref is dropped there, leaving
+        exactly the pin's +1 on the kept blocks."""
+        session = request.pin_session
+        block_pool = self.kv_cache_manager.block_pool
+        managers = self.kv_cache_manager.coordinator.single_type_managers
+        release = bool(getattr(request, "pin_release", False))
+
+        # 1. Pin this request's blocks (unless this is the release step).
+        new_pin: list[list] | None = None
+        if not release:
+            per_manager = [
+                list(m.req_to_blocks.get(request.request_id, [])) for m in managers
+            ]
+            block_pool.touch(tuple(per_manager))
+            new_pin = per_manager
+
+        # 2. Drop the session's previous pin.
+        prev = self._sage_pinned_sessions.pop(session, None)
+        if prev:
+            flat = [blk for blocks in prev for blk in blocks]
+            if flat:
+                block_pool.free_blocks(flat)
+
+        # 3. Record the new pin (none on release).
+        if new_pin is not None:
+            self._sage_pinned_sessions[session] = new_pin
+
+        # 4. On release (terminal step), free the session's budget reservation.
+        if release:
+            nb = self._sage_pin_reservations.pop(session, 0)
+            if nb:
+                self._sage_pin_reserved_blocks -= nb
+            self._sage_pin_full_need.pop(session, None)  # banker bookkeeping
+            self._sage_pin_traj.pop(session, None)       # trajectory record
+
+        logger.info(
+            "[SAGE_PIN] session=%s req=%s pinned_blocks=%d release=%s "
+            "active_pinned_sessions=%d",
+            session, request.request_id,
+            sum(len(b) for b in new_pin) if new_pin else 0,
+            release, len(self._sage_pinned_sessions),
+        )
 
     # ==================== Sage Concurrent Prefill Methods ====================
 
@@ -1681,20 +2171,45 @@ class Scheduler(SchedulerInterface):
         # Now assign all blocks to parent
         for manager_idx, manager in enumerate(coordinator.single_type_managers):
             if all_ordered_blocks_by_manager[manager_idx]:
+                from vllm.v1.core.sage_block_ownership import consolidate_parent_references
+                consolidated = consolidate_parent_references(
+                    all_ordered_blocks_by_manager[manager_idx], manager.block_pool)
+                if consolidated:
+                    logger.info("[SAGE_REF_HANDOFF] parent=%s manager=%d released_child_refs=%d",
+                                parent_id, manager_idx, consolidated)
                 manager.req_to_blocks[parent_id] = all_ordered_blocks_by_manager[manager_idx]
                 num_transferred_blocks = len(all_ordered_blocks_by_manager[manager_idx])
-                manager.num_cached_block[parent_id] = num_transferred_blocks
                 num_already_hashed = sum(
                     1
                     for blk in all_ordered_blocks_by_manager[manager_idx]
                     if blk.block_hash is not None
                 )
-                logger.info(
-                    f"[SAGE_ZERO_COPY]   Manager {manager_idx}: "
-                    f"{num_already_hashed} blocks already hashed, "
-                    f"set num_cached_block={num_transferred_blocks} "
-                    f"to skip re-caching transferred blocks"
-                )
+                if os.environ.get("SAGE_RECACHE_PARENT_PREFIX", "0") == "1":
+                    # Child hashes describe independently-prefilled chunk
+                    # token streams, not the ordered assembled parent. Remove
+                    # them and let the parent's first scheduled tail step call
+                    # cache_blocks with the parent's block hashes. The SAGE
+                    # RoPE/remap path writes the logical parent into the first
+                    # contiguous parent blocks before that step completes.
+                    self.kv_cache_manager.block_pool.evict_blocks({
+                        blk.block_id
+                        for blk in all_ordered_blocks_by_manager[manager_idx]
+                        if blk.block_hash is not None
+                    })
+                    manager.num_cached_block[parent_id] = 0
+                    logger.info(
+                        "[SAGE_PARENT_APC] Manager %d: evicted %d child "
+                        "hashes; parent %s will be recached in ordered form",
+                        manager_idx, num_already_hashed, parent_id,
+                    )
+                else:
+                    manager.num_cached_block[parent_id] = num_transferred_blocks
+                    logger.info(
+                        f"[SAGE_ZERO_COPY]   Manager {manager_idx}: "
+                        f"{num_already_hashed} blocks already hashed, "
+                        f"set num_cached_block={num_transferred_blocks} "
+                        f"to skip re-caching transferred blocks"
+                    )
                 logger.info(
                     f"[SAGE_ZERO_COPY]   Assigned {len(all_ordered_blocks_by_manager[manager_idx])} "
                     f"blocks to parent in manager {manager_idx}"
@@ -1709,6 +2224,10 @@ class Scheduler(SchedulerInterface):
         )
         
         return total_tokens, total_blocks, all_ordered_blocks_by_manager
+
+    def pop_sage_parent_prefix_cached_tokens(self, parent_id: str) -> int:
+        """Return the first child's native-APC hit count for parent output."""
+        return self.sage_parent_prefix_cached_tokens.pop(parent_id, 0)
 
     def allocate_sage_receive_blocks(
         self,
