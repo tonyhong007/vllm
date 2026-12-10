@@ -1230,91 +1230,17 @@ class OpenAIServing:
     def _extract_sage_prompt_metadata(
         request: ChatLikeRequest | ResponsesRequest,
     ) -> dict[str, Any]:
-        model_extra = getattr(request, "model_extra", None) or {}
-        if not isinstance(model_extra, dict):
-            return {}
+        extra = getattr(request, 'model_extra', None) or {}
+        if any(k in extra for k in ('pin_session', 'pin_release')):
+            raise ValueError('Prefix pinning metadata was removed; use native sessions')
+        if (extra.get('request_type', 'sequential') not in (None, 'sequential')
+                or any(extra.get(k) is not None for k in
+                       ('sage_request_id', 'parent_request_id', 'chunk_id', 'position',
+                        'total_chunks', 'parent_total_tokens', 'home_kv_address',
+                        'partition_strategy', 'num_partitions'))):
+            raise ValueError('Legacy concurrent chunk assembly was removed; use native sessions')
+        return {}
 
-        metadata: dict[str, Any] = {}
-
-        # SAGE prefix pinning works on NORMAL (sequential) requests, so extract
-        # these independently of request_type (which is absent for pinned steps).
-        if model_extra.get("pin_session") is not None:
-            metadata["pin_session"] = str(model_extra["pin_session"])
-        if model_extra.get("pin_release") is not None:
-            metadata["pin_release"] = bool(model_extra["pin_release"])
-        if model_extra.get("parent_total_tokens") is not None:
-            try:
-                metadata["parent_total_tokens"] = int(
-                    model_extra["parent_total_tokens"]
-                )
-            except (TypeError, ValueError):
-                pass
-
-        raw_request_type = model_extra.get("request_type")
-        if raw_request_type is None:
-            # Sequential request: returns {} for legacy traffic (byte-identical),
-            # or just the pin fields for a prefix-pinned step.
-            return metadata
-
-        request_type = str(raw_request_type).lower()
-        metadata["request_type"] = request_type
-
-        if request_type == "concurrent":
-            parent_request_id = (
-                model_extra.get("sage_request_id")
-                if model_extra.get("sage_request_id") is not None
-                else model_extra.get("parent_request_id")
-            )
-            if parent_request_id is None:
-                # Backward compatibility for older non-chat payload formats.
-                parent_request_id = model_extra.get("request_id")
-
-            required_fields = (
-                "chunk_id", "position", "total_chunks",
-                "query_token_count",
-            )
-            missing_fields = [
-                key for key in required_fields
-                if key not in model_extra or model_extra[key] is None
-            ]
-            if parent_request_id is None:
-                missing_fields.insert(0, "sage_request_id")
-            if missing_fields:
-                missing = ", ".join(missing_fields)
-                raise ValueError(
-                    "concurrent Sage requests must include the following fields "
-                    "in extra_body: sage_request_id, chunk_id, position, "
-                    "total_chunks, query_token_count. "
-                    f"Missing: {missing}."
-                )
-
-            metadata["request_id"] = str(parent_request_id)
-            metadata["chunk_id"] = model_extra["chunk_id"]
-            metadata["position"] = model_extra["position"]
-            metadata["total_chunks"] = model_extra["total_chunks"]
-            metadata["query_token_count"] = int(
-                model_extra["query_token_count"]
-            )
-
-            # Optional: total prompt tokens across all chunks of this parent.
-            # When supplied, the engine uses it to reserve the parent's full
-            # block budget on first-chunk admission and prevent sibling-chunk
-            # starvation under concurrent SAGE traffic.
-            if model_extra.get("parent_total_tokens") is not None:
-                try:
-                    metadata["parent_total_tokens"] = int(
-                        model_extra["parent_total_tokens"]
-                    )
-                except (TypeError, ValueError):
-                    pass
-
-            # Optional: multi-GPU parallel prefill fields.
-            if model_extra.get("home_kv_address") is not None:
-                metadata["home_kv_address"] = str(
-                    model_extra["home_kv_address"]
-                )
-
-        return metadata
 
     async def _process_inputs(
         self,

@@ -110,6 +110,11 @@ class Worker(WorkerBase):
             self.profiler = None
 
         self.use_v2_model_runner = envs.VLLM_USE_V2_MODEL_RUNNER
+        # Explicit diagnostic mode: default execution has no timing synchronization.
+        from vllm.v1.worker.sage_batch_timing import from_environment
+        self._sage_batch_timing = from_environment(
+            vllm_config, rank, cuda=torch.cuda, use_v2=self.use_v2_model_runner
+        )
 
     def sleep(self, level: int = 1) -> None:
         from vllm.device_allocator.cumem import CuMemAllocator
@@ -205,56 +210,10 @@ class Worker(WorkerBase):
                     free_device_bytes=free, total_device_bytes=total,
                     note="PyTorch high-water marks include KV pool, weights and scratch; not per-request KV")
 
-    def sage_register_per_layer_callback(
-        self, sage_engine, layer_name_to_idx: dict,
-    ) -> None:
-        """Register a callback on LMCacheConnectorV1 that sends each
-        layer's KV via SageKVTransferEngine during the forward pass.
 
-        The callback fires after each save_kv_layer call. It reads
-        sage_engine._pending_sends (populated by EngineCore before
-        each forward) to know which requests/blocks to send.
-        """
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-        connector = get_kv_transfer_group()
 
-        def _on_layer_saved(layer_name: str):
-            layer_idx = layer_name_to_idx.get(layer_name)
-            if layer_idx is None:
-                return  # non-attention layer
-            for send_info in sage_engine._pending_sends:
-                sage_engine.send_layer(
-                    layer_idx=layer_idx,
-                    layer_name=layer_name,
-                    block_ids=send_info["block_ids"],
-                    dest_address=send_info["dest_address"],
-                    transfer_id=send_info["transfer_id"],
-                )
 
-        connector._sage_per_layer_send_callback = _on_layer_saved
 
-    def sage_setup_pipelined_prompt(
-        self,
-        parent_id: str,
-        token_ids: torch.Tensor,
-        slot_mapping: torch.Tensor,
-        chunk_boundaries: list,
-        num_tokens: int,
-        query_token_count: int = 0,
-    ) -> None:
-        """Set up cached prompt inputs for pipelined recompute."""
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-        connector = get_kv_transfer_group()
-        adapter = getattr(connector, "_lmcache_engine", None)
-        if adapter is None:
-            return
-        adapter._sage_cached_prompt_inputs[parent_id] = {
-            "prompt_tokens": token_ids,
-            "prompt_slot_mapping": slot_mapping,
-            "chunk_boundaries": chunk_boundaries,
-            "prompt_len": num_tokens,
-            "query_token_count": query_token_count,
-        }
 
     def sage_score_and_partition(
         self,
@@ -297,63 +256,6 @@ class Worker(WorkerBase):
             int(block), float(delta), int(sink_skip),
         )
 
-    def sage_run_pipelined_recompute_layer(
-        self, parent_id: str, layer_idx: int,
-    ) -> None:
-        """RoPE correct + recompute a single layer on the home GPU.
-
-        Called from EngineCore when layer_idx's drain completes for all
-        chunks of parent_id. Handles RoPE correction for this layer,
-        then runs M selected tokens through the transformer layer.
-        """
-        from vllm.distributed.kv_transfer import get_kv_transfer_group
-        connector = get_kv_transfer_group()
-        adapter = getattr(connector, "_lmcache_engine", None)
-        if adapter is None:
-            return
-        kvcaches = self.model_runner.get_kv_caches()
-        if not kvcaches:
-            return
-        cached = adapter._sage_cached_prompt_inputs.get(parent_id)
-        if cached is None:
-            return
-        slot_mapping = cached["prompt_slot_mapping"]
-        N = int(cached["prompt_len"])
-        chunk_bounds = cached.get("chunk_boundaries")
-
-        # RoPE correct this single layer before processing.
-        if chunk_bounds is not None and len(chunk_bounds) >= 2:
-            _rope_bt = (
-                slot_mapping[:N:adapter._block_size] // adapter._block_size
-            ).clone().to(dtype=torch.long)
-            adapter._run_rope_prepass_and_remap(
-                req_id=parent_id,
-                chunk_boundaries=chunk_bounds,
-                slot_mapping=slot_mapping,
-                num_tokens=N,
-                rope_block_table=_rope_bt,
-                kvcaches=kvcaches,
-                layer_range=(layer_idx, layer_idx + 1),
-            )
-
-        # Process this layer (scoring at L0-L1, recompute at L2+).
-        # For tokenwise: override the recompute ratio at the check layer
-        # to match _run_tokenwise_pre_ttft's blend_from_gpu call.
-        token_ids = cached["prompt_tokens"]
-        _strategy = os.environ.get(
-            "LMCACHE_BLEND_INCREMENTAL_STRATEGY", "layer_wise"
-        )
-        _tw_ratio = None
-        if _strategy == "token_wise":
-            _tw_ratio = float(os.environ.get(
-                "SAGE_TOKENWISE_PRE_TTFT_RATIO",
-                os.environ.get("SAGE_LAYERWISE_PRE_TTFT_RATIO", "0.0"),
-            ))
-
-        adapter.sage_process_layer(
-            parent_id, layer_idx, kvcaches, slot_mapping, token_ids,
-            tokenwise_pre_ttft_ratio=_tw_ratio,
-        )
 
     def sage_warmup_blender(self) -> None:
         """Pre-warm the LMCache blender so the first real blend runs at
@@ -783,7 +685,9 @@ class Worker(WorkerBase):
     def sample_tokens(
         self, grammar_output: "GrammarOutput | None"
     ) -> ModelRunnerOutput | AsyncModelRunnerOutput:
-        return self.model_runner.sample_tokens(grammar_output)
+        context = getattr(self._sage_batch_timing, 'sample_context', nullcontext)
+        with context():
+            return self.model_runner.sample_tokens(grammar_output)
 
     @torch.inference_mode()
     def execute_model(
@@ -833,7 +737,10 @@ class Worker(WorkerBase):
             assert tensor_dict is not None
             intermediate_tensors = IntermediateTensors(tensor_dict)
 
-        with self.annotate_profile(scheduler_output):
+        timing = (self._sage_batch_timing.measure(
+            scheduler_output, self.model_runner.requests
+        ) if self._sage_batch_timing is not None else nullcontext())
+        with self.annotate_profile(scheduler_output), timing:
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
             )

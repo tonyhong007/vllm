@@ -94,61 +94,6 @@ class TokensPrompt(TypedDict):
     Optional cache salt to be used for prefix caching.
     """
 
-    request_type: NotRequired[RequestType]
-    """
-    Optional Sage request mode.
-    """
-
-    request_id: NotRequired[str | int]
-    """
-    Optional user-provided request ID. If set, vLLM uses this value
-    (or a derived chunk ID for concurrent chunks) as the internal request ID.
-    Required when request_type="concurrent".
-    Must be omitted when request_type="sequential".
-    """
-
-    chunk_id: NotRequired[int]
-    """
-    Optional chunk identifier for Sage concurrent chunk requests.
-    Required when request_type="concurrent".
-    Must be omitted when request_type="sequential".
-    Must be unique within a given request_id.
-    """
-
-    position: NotRequired[int]
-    """
-    Position of this chunk in the logical request.
-    Required when request_type="concurrent".
-    Must be omitted when request_type="sequential".
-    Must be in [0, total_chunks - 1] and unique within a given request_id.
-    """
-
-    total_chunks: NotRequired[int]
-    """
-    Total number of chunks for a Sage concurrent logical request.
-    Required when request_type="concurrent" (legacy client-split mode).
-    In engine-partition mode (partition_strategy set) it is the number of
-    client SUBMISSIONS (segments); omit for a single submission.
-    Must be omitted when request_type="sequential".
-    """
-
-    partition_strategy: NotRequired[str]
-    """
-    SAGE smart partitioning. When set ("uniform" | "smart"), the engine
-    further-splits THIS concurrent submission into ``num_partitions`` sub-chunks
-    before prefill (uniform even-split, or smart layer-0-attention cuts), instead
-    of the client pre-splitting. The engine generates the physical sub-chunk ids,
-    so ``chunk_id`` must be omitted. Single-submission: omit ``total_chunks``.
-    Multi-submission: set ``total_chunks`` = number of submissions and ``position``
-    = this submission's index; all submissions share one ``request_id`` and are
-    aggregated into one parent and blended after prefill.
-    """
-
-    num_partitions: NotRequired[int]
-    """
-    Number of sub-chunks to split this submission into (engine-partition mode).
-    ``1`` means do not split this submission.
-    """
 
 
 class EmbedsPrompt(TypedDict):

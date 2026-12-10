@@ -321,6 +321,9 @@ class GPUModelRunner(
         self.pcp_rank = 0 if self.pcp_world_size <= 1 else get_pcp_group().rank_in_group
         self.max_num_tokens = scheduler_config.max_num_batched_tokens
         self.max_num_reqs = scheduler_config.max_num_seqs
+        # PCP DualChunkSwap creates two attention rows per physical request.
+        # Admission and InputBatch remain sized by physical requests.
+        self.max_num_attn_reqs = self.max_num_reqs * (2 if self.pcp_world_size > 1 else 1)
 
         # PCP Virtual Request Manager (initialized only when pcp_world_size > 1)
         self.pcp_manager: PCPVirtualRequestManager | None = None
@@ -503,10 +506,10 @@ class GPUModelRunner(
         self.input_ids = self._make_buffer(self.max_num_tokens, dtype=torch.int32)
         self.positions = self._make_buffer(self.max_num_tokens, dtype=torch.int64)
         self.query_start_loc = self._make_buffer(
-            self.max_num_reqs + 1, dtype=torch.int32
+            self.max_num_attn_reqs + 1, dtype=torch.int32
         )
-        self.seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
-        self.encoder_seq_lens = self._make_buffer(self.max_num_reqs, dtype=torch.int32)
+        self.seq_lens = self._make_buffer(self.max_num_attn_reqs, dtype=torch.int32)
+        self.encoder_seq_lens = self._make_buffer(self.max_num_attn_reqs, dtype=torch.int32)
         if self.dcp_world_size > 1:
             self.dcp_local_seq_lens = self._make_buffer(
                 self.max_num_reqs, dtype=torch.int32
@@ -519,7 +522,7 @@ class GPUModelRunner(
         )
         self.is_token_ids = self._make_buffer(self.max_num_tokens, dtype=torch.bool)
         self.discard_request_mask = self._make_buffer(
-            self.max_num_reqs, dtype=torch.bool
+            self.max_num_attn_reqs, dtype=torch.bool
         )
         self.num_decode_draft_tokens = self._make_buffer(
             self.max_num_reqs, dtype=torch.int32
@@ -873,7 +876,7 @@ class GPUModelRunner(
 
             # Only relevant for models using M-RoPE (e.g, Qwen2-VL)
             if self.uses_mrope:
-                self._init_mrope_positions(req_state)
+                self._init_mrope_positions(req_state, new_req_data.sage_mrope_positions)
 
             # Only relevant for models using XD-RoPE (e.g, HunYuan-VL)
             if self.uses_xdrope_dim > 0:
@@ -1079,12 +1082,20 @@ class GPUModelRunner(
         for i, num_tokens in enumerate(num_accepted_tokens):
             self.input_batch.num_accepted_tokens_cpu[i] = num_tokens
 
-    def _init_mrope_positions(self, req_state: CachedRequestState):
+    def _init_mrope_positions(self, req_state: CachedRequestState, explicit_positions=None):
         model = self.get_model()
         assert supports_mrope(model), "M-RoPE support is not implemented."
         assert req_state.prompt_token_ids is not None, (
             "M-RoPE requires prompt_token_ids to be available."
         )
+
+        if explicit_positions is not None:
+            positions = torch.tensor(explicit_positions, dtype=torch.long)
+            if tuple(positions.shape) != (3, len(req_state.prompt_token_ids)):
+                raise ValueError('Explicit M-RoPE positions must cover the complete request prompt')
+            req_state.mrope_positions = positions
+            req_state.mrope_position_delta = int(positions.max()) + 1 - positions.shape[1]
+            return
 
         # SAGE concurrent chunk: slice the parent's full M-RoPE for this chunk
         # instead of recomputing per-chunk. Per-chunk get_mrope_input_positions

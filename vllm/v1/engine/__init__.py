@@ -109,17 +109,6 @@ class EngineCoreRequest(
     # position=submission index, all under one request_id, aggregated + blended.
     partition_strategy: str | None = None
     num_partitions: int | None = None
-    # SAGE prefix pinning (gated by SAGE_PREFIX_PIN): on a NORMAL sequential
-    # request, pin_session pins THIS request's prefix blocks under the session
-    # when it finishes (BlockPool.touch -> ref held -> non-evictable but still
-    # prefix-cache-hittable), dropping the session's previous pin. pin_release
-    # drops the session's pin without holding a new one (terminal step). Used by
-    # streaming-/lookahead-pinned: exact incremental prefill whose reused prefix
-    # cannot be LRU-evicted under memory pressure. parent_total_tokens on step 0
-    # reserves the full budget so concurrent pins never overcommit the pool.
-    pin_session: str | None = None
-    pin_release: bool = False
-
     @property
     def params(self) -> SamplingParams | PoolingParams:
         """Return the processed params (sampling or pooling)."""
@@ -223,18 +212,6 @@ class EngineCoreOutputs(
 
     utility_output: UtilityOutput | None = None
     finished_requests: set[str] | None = None
-
-    # SAGE parallel prefill: parents auto-registered inside EngineCore
-    # when the home GPU receives the first remote chunk for a request
-    # without local chunks. The frontend uses this to register the
-    # parent in the output_processor so wait_for_request can route
-    # the parent's decode tokens back to the caller.
-    concurrent_parents_added: list["EngineCoreRequest"] | None = None
-
-    # Completed concurrent children are normally invisible to the frontend.
-    # Streaming SAGE uses this acknowledgement to pace window ingestion while
-    # deliberately keeping the shared parent open until its final child.
-    sage_finished_chunks: set[str] | None = None
 
     # In DP case, used to signal that the current wave of requests
     # has finished and the engines are paused.

@@ -403,185 +403,15 @@ class InputProcessor:
         str | None,
         int | None,
     ]:
-        """Extract SAGE concurrent prefill metadata from the prompt dict.
+        """Reject removed chunk submission while retaining internal native metadata."""
+        if isinstance(prompt, dict):
+            if (prompt.get('request_type', 'sequential') not in (None, 'sequential')
+                    or any(prompt.get(k) is not None for k in
+                           ('chunk_id', 'position', 'total_chunks', 'parent_total_tokens',
+                            'home_kv_address', 'partition_strategy', 'num_partitions'))):
+                raise ValueError('Legacy concurrent chunk assembly was removed; use native sessions')
+        return ('sequential', None, None, None, None, None, None, None, None, None)
 
-        Returns:
-            (request_type, parent_request_id, chunk_id, position,
-             total_chunks, parent_total_tokens, query_token_count,
-             home_kv_address, partition_strategy, num_partitions)
-        """
-        request_type: RequestType = "sequential"
-        parent_request_id: str | None = None
-        chunk_id: int | None = None
-        position: int | None = None
-        total_chunks: int | None = None
-        parent_total_tokens: int | None = None
-        query_token_count: int | None = None
-        home_kv_address: str | None = None
-        partition_strategy: str | None = None
-        num_partitions: int | None = None
-
-        if not isinstance(prompt, dict):
-            return (
-                request_type,
-                parent_request_id,
-                chunk_id,
-                position,
-                total_chunks,
-                parent_total_tokens,
-                query_token_count,
-                home_kv_address,
-                partition_strategy,
-                num_partitions,
-            )
-
-        if "request_type" in prompt and prompt["request_type"] is not None:
-            raw_request_type = str(prompt["request_type"]).lower()
-            if raw_request_type not in ("sequential", "concurrent"):
-                raise ValueError(
-                    "request_type must be either 'sequential' or 'concurrent'."
-                )
-            request_type = cast(RequestType, raw_request_type)
-
-        if "request_id" in prompt and prompt["request_id"] is not None:
-            parent_request_id = str(prompt["request_id"])
-
-        if "chunk_id" in prompt and prompt["chunk_id"] is not None:
-            raw_chunk_id = prompt["chunk_id"]
-            if not isinstance(raw_chunk_id, int):
-                raise TypeError("chunk_id must be an integer.")
-            chunk_id = raw_chunk_id
-
-        if "position" in prompt and prompt["position"] is not None:
-            raw_position = prompt["position"]
-            if not isinstance(raw_position, int):
-                raise TypeError("position must be an integer.")
-            position = raw_position
-
-        if "total_chunks" in prompt and prompt["total_chunks"] is not None:
-            raw_total_chunks = prompt["total_chunks"]
-            if not isinstance(raw_total_chunks, int):
-                raise TypeError("total_chunks must be an integer.")
-            if raw_total_chunks <= 0:
-                raise ValueError("total_chunks must be greater than 0.")
-            total_chunks = raw_total_chunks
-
-        # Optional. When provided, the engine uses it to gate chunk admission
-        # at the parent level (see _sage_chunks_fit in core.py). Older clients
-        # that don't pass it fall back to per-chunk admission.
-        raw_parent_total_tokens = prompt.get("parent_total_tokens")
-        if raw_parent_total_tokens is not None:
-            try:
-                ptt = int(raw_parent_total_tokens)
-                if ptt > 0:
-                    parent_total_tokens = ptt
-            except (TypeError, ValueError):
-                parent_total_tokens = None
-
-        if prompt.get("query_token_count") is not None:
-            query_token_count = int(prompt["query_token_count"])
-
-        if prompt.get("home_kv_address") is not None:
-            home_kv_address = str(prompt["home_kv_address"])
-
-        if prompt.get("partition_strategy") is not None:
-            raw_ps = str(prompt["partition_strategy"]).lower()
-            if raw_ps not in ("uniform", "smart"):
-                raise ValueError(
-                    "partition_strategy must be 'uniform' or 'smart'."
-                )
-            partition_strategy = raw_ps
-
-        if prompt.get("num_partitions") is not None:
-            raw_np = prompt["num_partitions"]
-            if not isinstance(raw_np, int):
-                raise TypeError("num_partitions must be an integer.")
-            if raw_np <= 0:
-                raise ValueError("num_partitions must be greater than 0.")
-            num_partitions = raw_np
-
-        if request_type == "concurrent":
-            if parent_request_id is None:
-                raise ValueError(
-                    "concurrent requests must provide request_id in the prompt."
-                )
-            if partition_strategy is not None:
-                # Engine-partition mode: the engine further-splits THIS
-                # submission into num_partitions sub-chunks before prefill.
-                # total_chunks / position keep their normal meaning (number of
-                # client SUBMISSIONS and which one); omit total_chunks for the
-                # single-submission case (one segment). The engine generates the
-                # physical sub-chunk ids, so chunk_id must not be supplied.
-                if chunk_id is not None:
-                    raise ValueError(
-                        "partition requests must not supply chunk_id (the "
-                        "engine generates sub-chunk ids)."
-                    )
-                if num_partitions is None:
-                    raise ValueError(
-                        "partition requests must provide num_partitions."
-                    )
-                if total_chunks is not None:
-                    if position is None:
-                        raise ValueError(
-                            "multi-submission partition requests must provide "
-                            "position (the submission index)."
-                        )
-                    if position < 0 or position >= total_chunks:
-                        raise ValueError(
-                            "position must be in the range [0, total_chunks)."
-                        )
-                elif position is not None:
-                    raise ValueError(
-                        "position requires total_chunks for partition requests."
-                    )
-                if query_token_count is None:
-                    raise ValueError(
-                        "partition requests must provide query_token_count."
-                    )
-            else:
-                # Legacy: client pre-splits and submits each physical chunk.
-                if chunk_id is None:
-                    raise ValueError("concurrent requests must provide chunk_id.")
-                if position is None:
-                    raise ValueError("concurrent requests must provide position.")
-                if total_chunks is None:
-                    raise ValueError(
-                        "concurrent requests must provide total_chunks."
-                    )
-                if position < 0 or position >= total_chunks:
-                    raise ValueError(
-                        "position must be in the range [0, total_chunks)."
-                    )
-                if query_token_count is None:
-                    raise ValueError(
-                        "concurrent requests must provide query_token_count."
-                    )
-        else:
-            if (
-                parent_request_id is not None
-                or chunk_id is not None
-                or position is not None
-                or total_chunks is not None
-                or partition_strategy is not None
-            ):
-                raise ValueError(
-                    "sequential requests must not include request_id, "
-                    "chunk_id, position, total_chunks, or partition_strategy."
-                )
-
-        return (
-            request_type,
-            parent_request_id,
-            chunk_id,
-            position,
-            total_chunks,
-            parent_total_tokens,
-            query_token_count,
-            home_kv_address,
-            partition_strategy,
-            num_partitions,
-        )
 
     def process_inputs(
         self,
@@ -721,16 +551,8 @@ class InputProcessor:
                     )
                 )
 
-        # SAGE prefix pinning (sequential requests): parsed directly here since
-        # they need no concurrent validation. pin_session pins this request's
-        # prefix blocks on finish; pin_release drops the session's pin.
-        pin_session: str | None = None
-        pin_release: bool = False
-        if isinstance(prompt, dict):
-            if prompt.get("pin_session") is not None:
-                pin_session = str(prompt["pin_session"])
-            if prompt.get("pin_release") is not None:
-                pin_release = bool(prompt["pin_release"])
+        if isinstance(prompt, dict) and any(k in prompt for k in ('pin_session', 'pin_release')):
+            raise ValueError('Prefix pinning metadata was removed; use native sessions')
 
         return EngineCoreRequest(
             request_id=request_id,
@@ -756,8 +578,6 @@ class InputProcessor:
             home_kv_address=home_kv_address,
             partition_strategy=partition_strategy,
             num_partitions=num_partitions,
-            pin_session=pin_session,
-            pin_release=pin_release,
         )
 
     def _validate_model_inputs(

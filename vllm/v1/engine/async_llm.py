@@ -130,11 +130,6 @@ class AsyncLLM(EngineClient):
             tracer = init_tracer("vllm.llm_engine", endpoint)
             self.output_processor.tracer = tracer
 
-        # Concurrent Sage ingestion path:
-        # register a parent output stream once per parent request id.
-        self.concurrent_parent_output_registered: set[str] = set()
-        self._sage_child_parents: dict[str, str] = {}
-        self._sage_aborted_parents: set[str] = set()
 
         # EngineCore (starts the engine in background process).
         self.engine_core = EngineCoreClient.make_async_mp_client(
@@ -322,34 +317,8 @@ class AsyncLLM(EngineClient):
         # Use cloned params that may have been updated in process_inputs()
         params = request.params
 
-        # Concurrent Sage ingestion path:
-        # - One request queue (the first concurrent request for a parent id)
-        #   is bound to the parent final output stream.
-        # - Other chunk requests keep their own lightweight chunk outputs.
-        if request.request_type == "concurrent":
-            parent_request_id = request.parent_request_id
-            if parent_request_id is None:
-                raise ValueError(
-                    "concurrent requests must provide request_id "
-                    "(propagated as parent_request_id)."
-                )
-
-            if parent_request_id in self._sage_aborted_parents:
-                raise ValueError(f"SAGE parent {parent_request_id} was aborted; reject late sibling")
-            self._sage_child_parents[request.request_id] = parent_request_id
-
-            if parent_request_id not in self.concurrent_parent_output_registered:
-                parent_output_request = copy(request)
-                parent_output_request.request_id = parent_request_id
-                self.output_processor.add_request(
-                    parent_output_request, prompt_text, None, 0, queue
-                )
-                self.concurrent_parent_output_registered.add(parent_request_id)
-            else:
-                self.output_processor.add_request(request, prompt_text, None, 0, queue)
-
-            await self.engine_core.add_request_async(request)
-            return queue
+        if request.request_type != 'sequential':
+            raise ValueError('Legacy concurrent chunk assembly was removed; use native sessions')
 
         if is_pooling or params.n == 1:
             await self._add_request(request, prompt_text, None, 0, queue)
@@ -475,8 +444,6 @@ class AsyncLLM(EngineClient):
                 # own request cleanup based on finished.
                 finished = out.finished
                 assert isinstance(out, RequestOutput)
-                if finished and out.request_id in self.concurrent_parent_output_registered:
-                    self._sage_forget_parent(out.request_id)
                 yield out
 
         # If the request is disconnected by the client, generate()
@@ -562,12 +529,6 @@ class AsyncLLM(EngineClient):
                         )
 
                     output_processor.update_scheduler_stats(outputs.scheduler_stats)
-                    if outputs.finished_requests is not None:
-                        for finished_request_id in outputs.finished_requests:
-                            self.concurrent_parent_output_registered.discard(
-                                finished_request_id
-                            )
-
                     # 4) Logging.
                     # TODO(rob): make into a coroutine and launch it in
                     # background thread once Prometheus overhead is non-trivial.
@@ -590,26 +551,11 @@ class AsyncLLM(EngineClient):
         request_ids = (
             (request_id,) if isinstance(request_id, str) else as_list(request_id)
         )
-        parents = {self._sage_child_parents[rid] for rid in request_ids if rid in self._sage_child_parents}
-        parents.update(rid for rid in request_ids if rid in self.concurrent_parent_output_registered)
-        sage_ids = set(parents)
-        sage_ids.update(cid for cid, pid in self._sage_child_parents.items() if pid in parents)
-        request_ids = list(set(request_ids) | sage_ids)
-        for parent in parents:
-            self._sage_aborted_parents.add(parent)
-            self._sage_forget_parent(parent)
         all_request_ids = self.output_processor.abort_requests(request_ids)
-        # The primary chunk's output queue belongs to its PARENT, and finished
-        # chunks have left OutputProcessor already. Forward the full SAGE group.
-        await self.engine_core.abort_requests_async(list(set(all_request_ids) | sage_ids))
+        await self.engine_core.abort_requests_async(all_request_ids)
 
         if self.log_requests:
             logger.info("Aborted request(s) %s.", ",".join(request_ids))
-
-    def _sage_forget_parent(self, parent_id: str) -> None:
-        self.concurrent_parent_output_registered.discard(parent_id)
-        for child in [cid for cid, pid in self._sage_child_parents.items() if pid == parent_id]:
-            self._sage_child_parents.pop(child, None)
 
 
     async def sage_native_session(self, action, session=None, tokens=None, offset=None, source=None):
@@ -621,9 +567,7 @@ class AsyncLLM(EngineClient):
         # This diagnostic is intentionally limited to the single-engine harness.
         if not isinstance(state, dict):
             raise RuntimeError("SAGE idle diagnostics require a single engine")
-        frontend = {"output_requests": len(self.output_processor.request_states),
-                    "parent_outputs": len(self.concurrent_parent_output_registered),
-                    "child_mappings": len(self._sage_child_parents)}
+        frontend = {"output_requests": len(self.output_processor.request_states)}
         return {**state, "frontend": frontend,
                 "idle": state["idle"] and not any(frontend.values())}
 

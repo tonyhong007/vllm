@@ -694,11 +694,6 @@ if envs.VLLM_SERVER_DEV_MODE:
         """
         return JSONResponse(content=await engine_client(raw_request).sage_debug_state())
 
-    @router.post("/sage/pin_lease")
-    async def sage_pin_lease(raw_request: Request):
-        raise HTTPException(status_code=410, detail=
-            "Lease admission is retired; use /sage/native_session")
-
     @router.post("/sage/native_session")
     async def sage_native_session(raw_request: Request):
         """Dev-mode-only primitive append/status interface for the prototype."""

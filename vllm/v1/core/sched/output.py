@@ -48,7 +48,9 @@ class NewRequestData:
     prefill_token_ids: list[int] | None = None
 
     # Sage concurrent prefill: True if blocks were transferred from chunks
+    sage_mrope_positions: list[list[int]] | None = None
     sage_blocks_transferred: bool = False
+    sage_native_handoff: bool = False
     # Chunk boundary positions for GPU-direct blending (e.g., [0, 2770, 4615, ...])
     sage_chunk_boundaries: list[int] | None = None
     query_token_count: int = 0
@@ -72,7 +74,9 @@ class NewRequestData:
             lora_request=request.lora_request,
             prompt_embeds=request.prompt_embeds,
             prefill_token_ids=prefill_token_ids,
+            sage_mrope_positions=getattr(request, "sage_mrope_positions", None),
             sage_blocks_transferred=getattr(request, "sage_blocks_transferred", False),
+            sage_native_handoff=bool(getattr(request, "_sage_native_session", None)),
             sage_chunk_boundaries=getattr(request, "sage_chunk_boundaries", None),
             query_token_count=getattr(request, "query_token_count", 0) or 0,
             sage_repair_ranges=getattr(request, "sage_repair_ranges", None),

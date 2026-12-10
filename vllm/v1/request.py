@@ -58,8 +58,6 @@ class Request:
         home_kv_address: str | None = None,
         partition_strategy: str | None = None,
         num_partitions: int | None = None,
-        pin_session: str | None = None,
-        pin_release: bool = False,
     ) -> None:
         self.request_id = request_id
         self.client_index = client_index
@@ -120,6 +118,7 @@ class Request:
         self.cache_salt: str | None = cache_salt
 
         # Multi-modal related
+        self.sage_mrope_positions: list[list[int]] | None = None
         self.mm_features = mm_features or []
         self.num_encoder_inputs = len(self.mm_features)
         self.has_encoder_inputs = self.num_encoder_inputs > 0
@@ -141,11 +140,6 @@ class Request:
         # SAGE engine-side smart partitioning (per-submission directive).
         self.partition_strategy = partition_strategy
         self.num_partitions = num_partitions
-        # SAGE prefix pinning (gated by SAGE_PREFIX_PIN). pin_session: pin this
-        # request's prefix blocks under the session on finish; pin_release: drop
-        # the session's pin (terminal step).
-        self.pin_session = pin_session
-        self.pin_release = pin_release
         # State
         # The number of tokens with prefix cache hits.
         self.num_cached_tokens = -1
@@ -222,8 +216,6 @@ class Request:
             home_kv_address=request.home_kv_address,
             partition_strategy=request.partition_strategy,
             num_partitions=request.num_partitions,
-            pin_session=request.pin_session,
-            pin_release=request.pin_release,
         )
 
     def append_output_token_ids(
